@@ -1,0 +1,157 @@
+import contextlib
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import t3_switch as t
+
+
+class SwitchTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        data = self.root / "userdata"
+        state = self.root / "state"
+        chrome = self.root / "chrome"
+        for p in (state, data, chrome):
+            p.mkdir()
+        self.enterContext(
+            patch.multiple(
+                t,
+                STATE=state,
+                HOME=self.root,
+                CHROME=chrome,
+                DATA=data,
+                DB=data / "statev2.sqlite",
+                CURRENT=state / "current.app",
+                RUNTIME=data / "runtime",
+                OWNER=data / "owner",
+            )
+        )
+        self.enterContext(patch.object(t, "processes", return_value={}))
+        self.enterContext(
+            patch.object(
+                t, "run", side_effect=AssertionError("Unexpected external action")
+            )
+        )
+        self.enterContext(patch.object(t, "migrations", return_value=[[1, "first"]]))
+        self.enterContext(
+            patch.object(
+                t.subprocess, "run", side_effect=AssertionError("Unexpected launch")
+            )
+        )
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        (self.root / "dotfiles").mkdir()
+        for name in t.LINKS:
+            p = self.root / "dotfiles" / name
+            p.write_text("{}")
+            (data / name).symlink_to(p)
+        self.db = self.enterContext(contextlib.closing(sqlite3.connect(t.DB)))
+        self.db.executescript("""PRAGMA journal_mode=WAL;
+        CREATE TABLE effect_sql_migrations(migration_id,name);
+        INSERT INTO effect_sql_migrations VALUES(1,'first');
+        CREATE TABLE orchestration_v2_projection_runs(status);
+        CREATE TABLE orchestration_v2_projection_runtime_requests(status);
+        CREATE TABLE messages(body);
+        INSERT INTO messages VALUES('uncheckpointed');""")
+
+    def test_wal_and_links(self):
+        self.assertTrue(Path(str(t.DB) + "-wal").is_file())
+        t.backup("sample")
+        dest = next(t.STATE.glob("backup-*"))
+        self.assertTrue((dest / "verified.json").exists())
+        with t.readonly(dest / "userdata" / t.DB.name) as db:
+            self.assertEqual(
+                db.execute("select body from messages").fetchone(), ("uncheckpointed",)
+            )
+        for name in t.LINKS:
+            self.assertTrue((dest / "userdata" / name).is_symlink())
+            self.assertEqual((dest / "resolved" / name).read_text(), "{}")
+        self.assertFalse(list(dest.rglob("*-wal")))
+
+    def test_manifest(self):
+        for wrong in ([], [[1, "other"]], [[1, "first"], [2, "later"]]):
+            with self.assertRaises(ValueError):
+                t.check_db(t.DB, wrong, False)
+
+    def test_busy(self):
+        for table, status in [("runs", "running"), ("runtime_requests", "pending")]:
+            self.db.execute(
+                f"INSERT INTO orchestration_v2_projection_{table} VALUES(?)", (status,)
+            )
+            self.db.commit()
+            with self.assertRaises(t.Busy):
+                t.check_db(t.DB, t.migrations(), True)
+            self.db.execute(f"DELETE FROM orchestration_v2_projection_{table}")
+            self.db.commit()
+
+    def test_ambiguous(self):
+        t.RUNTIME.write_text("{}")
+        with self.assertRaises(t.Busy):
+            t.owner()
+
+    def test_selection(self):
+        self.assertEqual(t.selected(), t.OFFICIAL)
+        t.atomic_link(t.LOCAL)
+        self.assertEqual(t.selected(), t.LOCAL)
+        t.atomic_link(self.root)
+        with self.assertRaises(ValueError):
+            t.selected()
+
+    def test_no_validation(self):
+        with self.assertRaises(ValueError):
+            t.switch(t.LOCAL, False)
+        self.assertEqual(t.selected(), t.OFFICIAL)
+
+    def prepare(self):
+        (t.STATE / "pair.json").write_text("{}")
+        self.enterContext(patch.object(t, "validated_pair", return_value="pair"))
+        self.enterContext(patch.object(t, "check_profile"))
+        self.enterContext(patch.object(t, "backup"))
+
+    def test_dry_run(self):
+        self.prepare()
+        t.switch(t.LOCAL, True)
+        t.backup.assert_not_called()
+        self.assertFalse(t.CURRENT.is_symlink())
+
+    def test_race(self):
+        self.prepare()
+        self.enterContext(
+            patch.object(t, "owner", side_effect=[(t.OFFICIAL, 1), (t.OFFICIAL, 2)])
+        )
+        with self.assertRaises(ValueError):
+            t.switch(t.LOCAL, False)
+
+    def test_wrong_app(self):
+        self.prepare()
+        self.enterContext(patch.object(t.subprocess, "run"))
+        self.enterContext(
+            patch.object(t, "owner", side_effect=[None, None, None, (t.OFFICIAL, 1)])
+        )
+        with self.assertRaises(t.LaunchError):
+            t.switch(t.LOCAL, False)
+        self.assertFalse(t.CURRENT.is_symlink())
+
+    def test_switch(self):
+        self.prepare()
+        self.enterContext(patch.object(t.subprocess, "run"))
+        shim = self.root / ".t3/bin/t3"
+        shim.parent.mkdir(parents=True)
+        for target in (t.LOCAL, t.OFFICIAL):
+            shim.write_text(str(t.executable(target)))
+            with patch.object(t, "owner", side_effect=[None, None, None, (target, 1)]):
+                t.switch(target, False)
+            self.assertEqual(t.selected(), target)
+
+    def test_veto(self):
+        self.prepare()
+        self.enterContext(patch.object(t, "owner", return_value=(t.OFFICIAL, 123)))
+        with patch.object(t, "run", return_value="false") as quit_app:
+            with self.assertRaises(t.Busy):
+                t.switch(t.LOCAL, False)
+            quit_app.assert_called_once()
+        self.assertFalse(t.CURRENT.is_symlink())
