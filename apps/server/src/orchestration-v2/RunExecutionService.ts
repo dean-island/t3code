@@ -655,6 +655,32 @@ export function routeProviderEvent(
   }
 }
 
+/** Reuse the stream's one idle timer. No polling and no implicit cancellation or replay. */
+export function makeSilenceWatch(start: number) {
+  const delays = [30000, 60000, 120000];
+  let last = start;
+  let index = 0;
+  const requests = new Set<string>();
+  return {
+    activity(now: number) {
+      last = now;
+      index = 0;
+    },
+    request(id: string, pending: boolean) {
+      if (pending) requests.add(id);
+      else requests.delete(id);
+    },
+    dueAt(blocked: boolean) {
+      return blocked || requests.size > 0 ? Infinity : last + (delays[index] ?? Infinity);
+    },
+    take(now: number, blocked: boolean) {
+      if (now < this.dueAt(blocked)) return undefined;
+      index++;
+      return Math.floor((now - last) / 1000);
+    },
+  };
+}
+
 export class RunExecutionStartError extends Schema.TaggedError<RunExecutionStartError>()(
   "RunExecutionStartError",
   {
@@ -2090,8 +2116,14 @@ export const layer: Layer.Layer<
               readonly fiber: Fiber.Fiber<void>;
             }
           | undefined;
+        const silence = makeSilenceWatch(DateTime.toEpochMillis(yield* DateTime.now));
+        const busy = () => openRootToolCalls.size > 0 || pendingBackgroundProviderTurns.size > 0;
         const scheduleIdleFlush = Effect.suspend(() => {
-          const at = Math.min(assistantStreaming.nextIdleFlushAt() ?? Infinity, usage.dueAt());
+          const at = Math.min(
+            assistantStreaming.nextIdleFlushAt() ?? Infinity,
+            usage.dueAt(),
+            silence.dueAt(busy()),
+          );
           const watchesUsage = usage.dueAt() !== Infinity;
           if (
             idleFlushClosed ||
@@ -2146,6 +2178,53 @@ export const layer: Layer.Layer<
               : usage.takeDue(now);
           if (pending) yield* flushUsage(pending);
           const rootSettled = yield* Ref.get(rootRunFinalized);
+          const seconds = silence.take(now, busy());
+          if (seconds !== undefined && !rootSettled && !(yield* Ref.get(rootTerminalSeen))) {
+            yield* Effect.gen(function* () {
+              const at = yield* DateTime.now;
+              yield* eventSink.writeIfRunCurrent({
+                threadId: input.run.threadId,
+                runId: input.run.id,
+                activeAttemptId: input.attempt.id,
+                expectedStatus: "running",
+                events: [
+                  {
+                    id: yield* idAllocator.allocate.event({ threadId: input.run.threadId }),
+                    type: "turn-item.updated",
+                    threadId: input.run.threadId,
+                    runId: input.run.id,
+                    nodeId: input.rootNode.id,
+                    providerInstanceId: input.run.providerInstanceId,
+                    occurredAt: at,
+                    payload: {
+                      id: idAllocator.derive.runSignalTurnItem({
+                        runId: input.run.id,
+                        signal: "provider-silence",
+                      }),
+                      threadId: input.run.threadId,
+                      runId: input.run.id,
+                      nodeId: input.rootNode.id,
+                      providerThreadId: input.providerThread.id,
+                      providerTurnId: input.rootNode.providerTurnId,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: input.run.ordinal * 100 + 97,
+                      status: "completed",
+                      title: "Waiting for provider",
+                      startedAt: at,
+                      completedAt: at,
+                      updatedAt: at,
+                      type: "system_notice",
+                      level: "warning",
+                      message: `No provider events for ${seconds}s. The model may still be working. ${seconds >= 60 ? "Use Stop to interrupt, then check the last action before resuming." : "Waiting for an update."}`,
+                    },
+                  },
+                ],
+              });
+            }).pipe(
+              Effect.ignoreCause({ log: true, message: "Could not record provider silence" }),
+            );
+          }
           for (const event of assistantStreaming.takeIdleFlushes(now)) {
             // Settling the root run closed its messages; only children may still stream.
             if (rootSettled && streamedThreadId(event) === input.run.threadId) continue;
@@ -2167,6 +2246,10 @@ export const layer: Layer.Layer<
         }) {
           if (!accepted) return;
           const now = DateTime.toEpochMillis(yield* DateTime.now);
+          silence.activity(now);
+          if (event.type === "runtime_request.updated") {
+            silence.request(event.runtimeRequest.id, event.runtimeRequest.status === "pending");
+          }
           if (event.type === "turn.terminal") {
             yield* Ref.set(terminalEvent, event);
             const pending = usage.finish();
@@ -2615,7 +2698,9 @@ export const layer: Layer.Layer<
         // Install the consumer's finalizers before Stop can interrupt startup. Once we
         // submit the turn, the consumer must outlive the startup worker.
         const prepared = yield* Effect.acquireUseRelease(
-          Effect.forkDetach(consumeEvents, { startImmediately: true }),
+          Effect.forkDetach(scheduleIdleFlush.pipe(Effect.andThen(consumeEvents)), {
+            startImmediately: true,
+          }),
           (providerEventFiber) =>
             Effect.gen(function* () {
               yield* touchMcpCredential;

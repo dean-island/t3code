@@ -120,7 +120,9 @@ it.layer(layerTest)("CursorDriver", (it) => {
             assertComplete: Effect.void,
             open: (request) =>
               Effect.sync(() => {
-                openedKeys.push(request.options.apiKey);
+                openedKeys.push(
+                  typeof request.options.apiKey === "string" ? request.options.apiKey : undefined,
+                );
                 return {
                   agentId: "browser-auth-agent",
                   listMessages: Effect.succeed([]),

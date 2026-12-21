@@ -531,7 +531,9 @@ export const make = Effect.gen(function* () {
         appImage: Option.getOrUndefined(config.appImagePath),
         isDebPackage,
         manualInstall,
-        disabledByEnv: config.disableAutoUpdate,
+        disabledByEnv:
+          config.disableAutoUpdate ||
+          (typeof __T3CODE_LOCAL_FORK__ !== "undefined" && __T3CODE_LOCAL_FORK__),
         hasUpdateFeedConfig:
           Option.isSome(appUpdateYmlConfig) || mockUpdates || policy.feedUrl !== undefined,
       }),
@@ -1729,3 +1731,5 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(DesktopUpdates, make);
+
+declare const __T3CODE_LOCAL_FORK__: boolean;

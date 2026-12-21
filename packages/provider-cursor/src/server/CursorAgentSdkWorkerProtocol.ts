@@ -3,8 +3,11 @@ import type {
   AgentOptions,
   InteractionUpdate,
   RunResult,
+  SDKModel,
   SDKUserMessage,
   SendOptions,
+  ToolApprovalRequest,
+  ToolApprovalDecision,
   SteerAckOutcome,
 } from "@cursor/sdk";
 import type { OrchestrationV2ProviderSession, ThreadId } from "@t3tools/contracts";
@@ -67,12 +70,19 @@ export type SerializedRunResult = Omit<RunResult, "error"> & {
 
 export type CursorWorkerRequest =
   | {
+      readonly type: "approvalDecision";
+      readonly id: number;
+      readonly approvalId: number;
+      readonly decision: ToolApprovalDecision;
+    }
+  | {
       readonly id: number;
       readonly type: "open";
       readonly operation: CursorAgentSdkOpenInput["operation"];
       readonly agentId?: string;
       readonly storeCwd?: string;
       readonly options: AgentOptions;
+      readonly localModelCatalog?: ReadonlyArray<SDKModel>;
       readonly threadId: ThreadId;
       readonly providerSessionId: OrchestrationV2ProviderSession["id"];
     }
@@ -82,9 +92,11 @@ export type CursorWorkerRequest =
       readonly sessionId: number;
       readonly message: string | SDKUserMessage;
       readonly options?: Omit<SendOptions, "onDelta">;
+      readonly localModelCatalog?: ReadonlyArray<SDKModel>;
       readonly summarize?: boolean;
       readonly resume?: boolean;
       readonly listenBackgroundShells?: boolean;
+      readonly listenApprovals?: boolean;
     }
   | {
       readonly id: number;
@@ -127,6 +139,16 @@ export type CursorWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly type: "prewarmWorkspace";
+      readonly options: AgentOptions;
+    }
+  | {
+      readonly id: number;
+      readonly type: "releasePrewarmWorkspace";
+      readonly prewarmId: number;
+    }
+  | {
+      readonly id: number;
       readonly type: "closeSession";
       readonly sessionId: number;
     }
@@ -156,6 +178,13 @@ export type CursorWorkerResponsePayload =
   | null;
 
 export type CursorWorkerMessage =
+  | {
+      readonly type: "approval";
+      readonly sendId: number;
+      readonly approvalId: number;
+      readonly request: ToolApprovalRequest;
+    }
+  | { readonly type: "approvalCancelled"; readonly sendId: number; readonly approvalId: number }
   | {
       readonly type: "response";
       readonly id: number;

@@ -48,10 +48,25 @@ AdapterContract.suite("CursorAdapter", {
       });
       return { adapter, awaitTurnStarted: Deferred.await(started) };
     }),
-  runtimeRequest: {
-    unsupported:
-      "CursorAdapter handles tool permissions via SDK workspace policy without interactive runtime requests",
-  },
+  runtimeRequest: () =>
+    makeTestCursorAdapter({
+      onSend: ({ agentId, runId, input }) =>
+        Effect.succeed({
+          agentId,
+          runId,
+          cancel: Effect.void,
+          wait: Effect.gen(function* () {
+            const result = yield* input.onApproval!({
+              kind: "write",
+              path: "/outside/review.md",
+              isNewFile: false,
+              diff: "-old\n+new",
+            });
+            if (result.kind !== "approved") return yield* Effect.die("Expected one approved edit");
+            return cursorRunResult("finished", { id: runId });
+          }),
+        }),
+    }),
   turnFailure: () =>
     makeTestCursorAdapter({
       onSend: ({ agentId, runId }) =>

@@ -467,6 +467,21 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              // A missing acknowledgement is ambiguous even if the run just completed.
+              // Preserve that distinction through the completion race and never replay it.
+              Effect.timeoutOrElse({
+                duration: "10 seconds",
+                orElse: () =>
+                  Effect.fail(
+                    new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "steer",
+                      providerTurnId: input.providerTurnId,
+                      cause:
+                        "No steering acknowledgement after 10 seconds. Delivery is unknown. Check the turn before resending.",
+                    }),
+                  ),
+              }),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
                   Effect.fail(

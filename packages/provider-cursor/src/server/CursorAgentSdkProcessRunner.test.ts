@@ -52,6 +52,12 @@ rl.on("line", (line) => {
     send({ type: "response", id: req.id, ok: true, result: { agentId: "agent-worker-1" } });
     return;
   }
+  if (req.type === "approvalDecision") {
+    if (req.approvalId !== 42 || req.decision.kind !== "rejected") process.exit(19);
+    send({type:"delta", sendId:reqForApproval,update:{type:"text-delta",text:"late"}});
+    send({type:"runDone",sendId:reqForApproval,ok:true,result:{id:"run-worker-1",status:"finished",requestId:"req-1",result:"early-late"}});
+    return;
+  }
   if (req.type === "send") {
     if (mode === "hang-send") {
       send({ type: "protocolLog", providerSessionId: "provider-session-worker-test", event: { direction: "incoming", stage: "decoded", payload: { type: "run.started", runId: "pending", agentId: "agent-worker-1" } } });
@@ -67,6 +73,11 @@ rl.on("line", (line) => {
     send({ type: "startupPhase", sendId: req.id, phase: "plugins" });
     send({ type: "delta", sendId: req.id, update: { type: "text-delta", text: "early-" } });
     send({ type: "response", id: req.id, ok: true, result: { runId: "run-worker-1", agentId: "agent-worker-1" } });
+    if (req.listenApprovals) {
+      globalThis.reqForApproval = req.id;
+      send({type:"approval",sendId:req.id,approvalId:42,request:{kind:"delete",path:"/outside/file"}});
+      return;
+    }
     if (mode === "cancel") {
       return;
     }
@@ -315,6 +326,11 @@ describe("CursorAgentSdkProcessRunner", () => {
           const startupPhases: Array<string> = [];
           const run = yield* session.send({
             message: "hi",
+            onApproval: (request) =>
+              Effect.sync(() => {
+                assert.deepEqual(request, { kind: "delete", path: "/outside/file" });
+                return { kind: "rejected", reason: "Keep this file" } as const;
+              }),
             onStartupPhase: (phase) => Effect.sync(() => startupPhases.push(phase)),
             onDelta: (update) =>
               Effect.gen(function* () {

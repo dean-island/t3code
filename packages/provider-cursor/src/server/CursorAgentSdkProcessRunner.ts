@@ -1,4 +1,10 @@
-import type { AgentMessage, InteractionUpdate, RunResult, SteerAckOutcome } from "@cursor/sdk";
+import type {
+  ToolApprovalDecision,
+  AgentMessage,
+  InteractionUpdate,
+  RunResult,
+  SteerAckOutcome,
+} from "@cursor/sdk";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -55,6 +61,8 @@ interface ActiveWorkerRun {
   readonly sessionId: number;
   readonly queue: Queue.Queue<RunQueueItem>;
   readonly waitDeferred: Deferred.Deferred<RunResult, CursorAgentSdk.CursorAgentSdkRunnerError>;
+  readonly onApproval: CursorAgentSdk.CursorAgentSdkSendInput<never>["onApproval"];
+  readonly approvals: Map<number, Deferred.Deferred<void>>;
   readonly onStartupPhase: ((phase: string) => Effect.Effect<void>) | undefined;
   doneEnqueued: boolean;
 }
@@ -109,6 +117,7 @@ interface SpawnedCursorWorker {
     sessionId: number,
     sendId: number,
     onStartupPhase: ActiveWorkerRun["onStartupPhase"],
+    onApproval: ActiveWorkerRun["onApproval"],
   ) => Effect.Effect<ActiveWorkerRun>;
   readonly unregisterRun: (sendId: number) => Effect.Effect<void>;
   readonly failSessionRuns: (sessionId: number) => Effect.Effect<void>;
@@ -368,6 +377,43 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
               }
               return Effect.void;
             }
+            case "approvalCancelled": {
+              const cancelled = activeRuns.get(parsed.sendId)?.approvals.get(parsed.approvalId);
+              return cancelled
+                ? Deferred.succeed(cancelled, undefined).pipe(Effect.asVoid)
+                : Effect.void;
+            }
+            case "approval": {
+              const run = activeRuns.get(parsed.sendId);
+              const ask = run?.onApproval;
+              const reject = {
+                kind: "rejected" as const,
+                reason: "T3 cannot approve this operation. Report the blocked action immediately.",
+              };
+              const reply = (decision: ToolApprovalDecision) =>
+                writeFrame(
+                  {
+                    type: "approvalDecision",
+                    id: nextId(),
+                    approvalId: parsed.approvalId,
+                    decision,
+                  },
+                  "approval",
+                ).pipe(Effect.ignore);
+              if (!run || run.doneEnqueued || !ask) return reply(reject);
+              // Keep draining stdout while the user decides. A stop or worker exit cancels the wait.
+              return Effect.gen(function* () {
+                const cancelled = yield* Deferred.make<void>();
+                run.approvals.set(parsed.approvalId, cancelled);
+                yield* ask(parsed.request).pipe(
+                  Effect.catchDefect(() => Effect.succeed(reject)),
+                  Effect.flatMap(reply),
+                  Effect.raceFirst(Deferred.await(cancelled)),
+                  Effect.ensuring(Effect.sync(() => run.approvals.delete(parsed.approvalId))),
+                  Effect.forkIn(workerScope),
+                );
+              });
+            }
             case "startupPhase":
               return activeRuns.get(parsed.sendId)?.onStartupPhase?.(parsed.phase) ?? Effect.void;
             case "runDone": {
@@ -615,6 +661,7 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           sessionId: number,
           sendId: number,
           onStartupPhase: ActiveWorkerRun["onStartupPhase"],
+          onApproval: ActiveWorkerRun["onApproval"],
         ) {
           const queue = yield* Queue.unbounded<RunQueueItem>();
           const waitDeferred = yield* Deferred.make<
@@ -626,6 +673,8 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
             queue,
             waitDeferred,
             onStartupPhase,
+            onApproval,
+            approvals: new Map(),
             doneEnqueued: false,
           };
           activeRuns.set(sendId, state);
@@ -658,6 +707,8 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           registerRun,
           unregisterRun: (sendId) =>
             Effect.suspend(() => {
+              for (const cancelled of activeRuns.get(sendId)?.approvals.values() ?? [])
+                Deferred.doneUnsafe(cancelled, Effect.void);
               activeRuns.delete(sendId);
               if (terminated !== undefined && !deadTeardownScheduled && !hasDrainingRuns()) {
                 deadTeardownScheduled = true;
@@ -827,6 +878,9 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
               ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
               ...(input.storeCwd === undefined ? {} : { storeCwd: input.storeCwd }),
               options: input.options,
+              ...(input.localModelCatalog === undefined
+                ? {}
+                : { localModelCatalog: input.localModelCatalog }),
               threadId: input.threadId,
               providerSessionId: input.providerSessionId,
             },
@@ -891,6 +945,7 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
                 sessionId,
                 sendId,
                 sendInput.onStartupPhase,
+                sendInput.onApproval,
               );
               let transmitted = false;
               let acknowledged = false;
@@ -904,7 +959,11 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
                     type: "send",
                     sessionId,
                     message: sendInput.message,
+                    ...(sendInput.onApproval ? { listenApprovals: true } : {}),
                     ...(sendInput.options === undefined ? {} : { options: sendInput.options }),
+                    ...(sendInput.localModelCatalog === undefined
+                      ? {}
+                      : { localModelCatalog: sendInput.localModelCatalog }),
                     ...(sendInput.summarize === undefined
                       ? {}
                       : { summarize: sendInput.summarize }),
@@ -1173,6 +1232,45 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
             Effect.ensuring(releaseWorker(lease)),
           );
       }),
+      prewarmWorkspace: Effect.fn("CursorAgentSdkProcessRunner.prewarmWorkspace")(
+        function* (input) {
+          let prewarmId: number | undefined;
+          const leaseOpt = yield* Effect.acquireRelease(
+            acquireWorker.pipe(Effect.option),
+            (heldOpt) =>
+              Option.isSome(heldOpt)
+                ? (prewarmId === undefined
+                    ? Effect.void
+                    : heldOpt.value.worker
+                        .request(
+                          (id) => ({
+                            id,
+                            type: "releasePrewarmWorkspace",
+                            prewarmId: prewarmId!,
+                          }),
+                          "releasePrewarmWorkspace",
+                        )
+                        .pipe(Effect.timeoutOption(WORKER_CLOSE_TIMEOUT), Effect.ignore)
+                  ).pipe(Effect.ensuring(releaseWorker(heldOpt.value)))
+                : Effect.void,
+          );
+          if (Option.isNone(leaseOpt)) return;
+          const { worker } = leaseOpt.value;
+          const id = worker.nextId();
+          prewarmId = id;
+          yield* worker
+            .requestWithId(
+              id,
+              {
+                id,
+                type: "prewarmWorkspace",
+                options: input.options,
+              },
+              "prewarmLocalWorkspace",
+            )
+            .pipe(Effect.ignore);
+        },
+      ),
       assertComplete: Effect.void,
     });
   },

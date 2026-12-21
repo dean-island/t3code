@@ -123,12 +123,26 @@ export function resolveMessageDispatch(
     message.deliveryIntent,
   );
   // A provider runs a steered command in place of the turn's task, so commands wait.
-  return mode.type === "steer_active" && isSlashCommand(message)
+  return mode.type === "steer_active" &&
+    (isSlashCommand(message) || /^\$[a-z][a-z0-9:_-]*(?:\s|$)/u.test(message.text.trim()))
     ? { type: "queue_after_active" }
     : mode;
 }
 
 /** How a message joins active work when it is free to steer. */
+/**
+ * A steer aborts the provider's pending question or approval callback before the person
+ * answers it, so while one is pending, any steer waits behind the turn instead. A request
+ * answered by a message has no callback and does not hold steers.
+ */
+export function waitsOnPendingRequest(
+  projection: Pick<OrchestrationV2ThreadProjection, "runtimeRequests">,
+): boolean {
+  return projection.runtimeRequests.some(
+    (request) => request.status === "pending" && request.responseCapability.type !== "message",
+  );
+}
+
 export function resolveMessageDispatchIntent(
   projection: OrchestrationV2ThreadProjection,
   requestedMode: MessageDispatchMode,
@@ -136,6 +150,7 @@ export function resolveMessageDispatchIntent(
 ): MessageDispatchMode {
   const mode = resolveDeliveryIntent(projection, requestedMode, deliveryIntent);
   if (mode.type !== "steer_active") return mode;
+  if (waitsOnPendingRequest(projection)) return { type: "queue_after_active" };
   // Compaction and sign-out cannot accept steers; queue follow-ups.
   const target = projection.runs.find((run) => run.id === mode.targetRunId);
   const targetMessage = projection.messages.find((message) => message.id === target?.userMessageId);

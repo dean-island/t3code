@@ -61,6 +61,7 @@ function dispatchProjection(
       sessionCapabilities === undefined
         ? []
         : [{ runAttemptId: activeAttemptId, status: "running" }],
+    runtimeRequests: [],
   } as unknown as OrchestrationV2ThreadProjection;
 }
 
@@ -212,6 +213,9 @@ it("queues a steer for a provider that cannot steer either way", () => {
 
 // regression: #32606 a slash command steered into a running turn replaced the task
 it.each([
+  ["$done", { type: "queue_after_active" }],
+  ["$review 42", { type: "queue_after_active" }],
+  ["$PATH is missing", { type: "steer_active", targetRunId: activeRunId }],
   ["/compact", { type: "queue_after_active" }],
   ["/home/me/x.ts fails", { type: "steer_active", targetRunId: activeRunId }],
 ] as const)("steers %j only when it is not a slash command", (text, expected) => {
@@ -261,6 +265,58 @@ it.each(["/compact"])("queues a steer sent while %s runs", (text) => {
     { type: "restart_active", targetRunId: activeRunId },
   );
 });
+
+it.each(["user_input", "command"] as const)(
+  "queues every steer while the active turn waits on a pending %s request",
+  (kind) => {
+    const projection = dispatchProjection(baseCapabilities);
+    const waiting = {
+      ...projection,
+      runtimeRequests: [{ kind, status: "pending", responseCapability: { type: "live" } }],
+    } as unknown as OrchestrationV2ThreadProjection;
+    for (const deliveryIntent of ["auto", "steer"] as const) {
+      assert.deepEqual(
+        CommandPolicy.resolveMessageDispatchIntent(
+          waiting,
+          { type: "start_immediately" },
+          deliveryIntent,
+        ),
+        { type: "queue_after_active" },
+      );
+    }
+    assert.deepEqual(
+      CommandPolicy.resolveMessageDispatchIntent(waiting, {
+        type: "steer_active",
+        targetRunId: activeRunId,
+      }),
+      { type: "queue_after_active" },
+    );
+    assert.deepEqual(
+      CommandPolicy.resolveMessageDispatchIntent(waiting, { type: "start_immediately" }, "restart"),
+      { type: "restart_active", targetRunId: activeRunId },
+    );
+    // An answered request, or one answered by a later message, has no callback to abort.
+    for (const request of [
+      { kind, status: "resolved", responseCapability: { type: "live" } },
+      { kind, status: "pending", responseCapability: { type: "message" } },
+    ]) {
+      const nonBlocking = {
+        ...projection,
+        runtimeRequests: [request],
+      } as unknown as OrchestrationV2ThreadProjection;
+      for (const deliveryIntent of ["auto", "steer"] as const) {
+        assert.deepEqual(
+          CommandPolicy.resolveMessageDispatchIntent(
+            nonBlocking,
+            { type: "start_immediately" },
+            deliveryIntent,
+          ),
+          { type: "steer_active", targetRunId: activeRunId },
+        );
+      }
+    }
+  },
+);
 
 const layer = it.layer(CommandPolicy.layer);
 
