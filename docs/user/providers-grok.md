@@ -24,6 +24,10 @@ Threads from the retired Grok Build ACP integration remain readable in T3 Code. 
 - **Cloud agents**: Not yet supported—runs operate locally in your T3 Code workspace.
 - **Permissions**: **Full access** disables the SDK's sandbox; restricted modes enable it. On Windows, the Cursor SDK has no filesystem sandbox, so **Auto** and **Supervised** run without filesystem isolation when the SDK's Auto-review is enabled, while **Auto-accept edits** cannot start on Windows.
 
+### Approving an operation
+
+In a restricted agent session, T3 shows **Allow once** and **Deny** when the SDK requests approval for a shell command, file operation or MCP call. Each decision applies to one operation, including requests from subagents. Stopping the run cancels pending requests. Some policies block an operation without offering approval. Check the warning in the thread for the reason.
+
 ## MCP servers and plugins
 
 The SDK loads MCP servers and plugins from `~/.cursor/mcp.json`, `~/.cursor/plugins`, and (in **Full access** only) the project's `.cursor/mcp.json`.

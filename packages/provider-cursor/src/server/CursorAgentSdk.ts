@@ -7,6 +7,8 @@ import type {
   RunResult,
   SDKUserMessage,
   SendOptions,
+  ToolApprovalRequest,
+  ToolApprovalDecision,
   SteerAckOutcome,
 } from "@cursor/sdk";
 import * as NodeAsyncHooks from "node:async_hooks";
@@ -118,6 +120,7 @@ export interface CursorAgentSdkOpenInput {
 export interface CursorAgentSdkSendInput<Error> {
   readonly message: string | SDKUserMessage;
   readonly options?: Omit<SendOptions, "onDelta">;
+  readonly onApproval?: (request: ToolApprovalRequest) => Effect.Effect<ToolApprovalDecision>;
   readonly onDelta?: (update: InteractionUpdate) => Effect.Effect<void, Error>;
   /** Runs `agent.summarize()` instead, which takes no message or options. */
   readonly summarize?: boolean;
@@ -813,8 +816,18 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
 
           const startSdkRun = () => {
             if (sendInput.summarize === true) return agent.summarize();
+            const approve = sendInput.onApproval;
             const options: SendOptions = {
               ...sendInput.options,
+              ...(approve
+                ? {
+                    local: {
+                      ...sendInput.options?.local,
+                      onToolApproval: (request, { signal }) =>
+                        Effect.runPromiseWith(context)(approve(request), { signal }),
+                    },
+                  }
+                : {}),
               onDelta: async ({ update }) => {
                 if (!callbacksReady) {
                   pendingUpdates.push(update);

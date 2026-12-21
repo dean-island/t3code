@@ -1,9 +1,10 @@
-import type { ListRunsOptions, SDKAgent } from "@cursor/sdk";
+import type { ListRunsOptions, SDKAgent, ToolApprovalHandler } from "@cursor/sdk";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Exit from "effect/Exit";
@@ -38,7 +39,10 @@ const cursorSdkMock = vi.hoisted(() => {
   const send = vi.fn(
     async (
       _message: unknown,
-      options: { readonly onDelta?: (input: { readonly update: unknown }) => Promise<void> },
+      options: {
+        readonly local?: { readonly onToolApproval?: ToolApprovalHandler };
+        readonly onDelta?: (input: { readonly update: unknown }) => Promise<void>;
+      },
     ) => {
       runOperations.push("run.start");
       if (storedRuns.some((run) => run.status === "running")) {
@@ -406,6 +410,39 @@ describe("CursorAgentSdkRunner", () => {
           outputPath: "/terminals/20.txt",
         },
       ]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("cancels a live approval when Cursor aborts and leaves unrestricted sends alone", () =>
+    Effect.gen(function* () {
+      const runner = yield* CursorAgentSdk.CursorAgentSdkRunner;
+      const session = yield* runner.open({
+        operation: "create",
+        options: {},
+        threadId: ThreadId.make("cursor-approval"),
+        providerSessionId: ProviderSessionId.make("cursor-approval"),
+      });
+      const asking = yield* Deferred.make<void>();
+      const stopped = yield* Deferred.make<void>();
+      const run = yield* session.send({
+        message: "edit",
+        onApproval: () =>
+          Deferred.succeed(asking, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
+          ),
+      });
+      const approve = cursorSdkMock.send.mock.calls.at(-1)![1].local!.onToolApproval!;
+      const waiting = yield* Effect.promise((signal) =>
+        approve({ kind: "delete", path: "/outside/file" }, { signal }).catch(() => undefined),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(asking);
+      yield* Fiber.interrupt(waiting);
+      yield* Deferred.await(stopped);
+      yield* run.wait;
+      const plain = yield* session.send({ message: "plain" });
+      assert.isUndefined(cursorSdkMock.send.mock.calls.at(-1)![1].local?.onToolApproval);
+      yield* plain.wait;
     }).pipe(Effect.provide(layerTest)),
   );
 

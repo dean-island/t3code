@@ -1,3 +1,4 @@
+import type { ToolApprovalDecision, ToolApprovalRequest } from "@cursor/sdk";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -80,6 +81,25 @@ const runCursorSdkWorkerWithStdio = Effect.fn("CursorAgentSdkWorker.run")(functi
     number,
     { readonly sessionId: number; readonly run: CursorAgentSdk.CursorAgentSdkRun }
   >();
+  let nextApproval = 0;
+  const approvals = new Map<number, Deferred.Deferred<ToolApprovalDecision>>();
+  const ask = Effect.fn("CursorWorker.ask")(function* (
+    sendId: number,
+    request: ToolApprovalRequest,
+  ) {
+    const approvalId = ++nextApproval;
+    const answer = yield* Deferred.make<ToolApprovalDecision>();
+    approvals.set(approvalId, answer);
+    writeMessage({ type: "approval", sendId, approvalId, request });
+    return yield* Deferred.await(answer).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (approvals.delete(approvalId))
+            writeMessage({ type: "approvalCancelled", sendId, approvalId });
+        }),
+      ),
+    );
+  });
   const backgroundShellStops = new Map<string, () => void>();
   const startingSendIds = new Set<number>();
   const pendingCancelledSendIds = new Set<number>();
@@ -201,6 +221,14 @@ const runCursorSdkWorkerWithStdio = Effect.fn("CursorAgentSdkWorker.run")(functi
         return;
       }
 
+      case "approvalDecision": {
+        const answer = approvals.get(req.approvalId);
+        if (answer) {
+          approvals.delete(req.approvalId);
+          yield* Deferred.succeed(answer, req.decision);
+        }
+        return;
+      }
       case "send": {
         const session = sessions.get(req.sessionId);
         if (session === undefined) {
@@ -217,6 +245,9 @@ const runCursorSdkWorkerWithStdio = Effect.fn("CursorAgentSdkWorker.run")(functi
         const exit = yield* Effect.exit(
           session.send({
             message: req.message,
+            ...(req.listenApprovals
+              ? { onApproval: (request: ToolApprovalRequest) => ask(req.id, request) }
+              : {}),
             ...(req.options === undefined ? {} : { options: req.options }),
             ...(req.summarize === undefined ? {} : { summarize: req.summarize }),
             ...(req.resume === undefined ? {} : { resume: req.resume }),

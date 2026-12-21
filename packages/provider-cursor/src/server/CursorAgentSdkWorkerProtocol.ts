@@ -5,6 +5,8 @@ import type {
   RunResult,
   SDKUserMessage,
   SendOptions,
+  ToolApprovalRequest,
+  ToolApprovalDecision,
   SteerAckOutcome,
 } from "@cursor/sdk";
 import type { OrchestrationV2ProviderSession, ThreadId } from "@t3tools/contracts";
@@ -67,6 +69,12 @@ export type SerializedRunResult = Omit<RunResult, "error"> & {
 
 export type CursorWorkerRequest =
   | {
+      readonly type: "approvalDecision";
+      readonly id: number;
+      readonly approvalId: number;
+      readonly decision: ToolApprovalDecision;
+    }
+  | {
       readonly id: number;
       readonly type: "open";
       readonly operation: CursorAgentSdkOpenInput["operation"];
@@ -85,6 +93,7 @@ export type CursorWorkerRequest =
       readonly summarize?: boolean;
       readonly resume?: boolean;
       readonly listenBackgroundShells?: boolean;
+      readonly listenApprovals?: boolean;
     }
   | {
       readonly id: number;
@@ -156,6 +165,13 @@ export type CursorWorkerResponsePayload =
   | null;
 
 export type CursorWorkerMessage =
+  | {
+      readonly type: "approval";
+      readonly sendId: number;
+      readonly approvalId: number;
+      readonly request: ToolApprovalRequest;
+    }
+  | { readonly type: "approvalCancelled"; readonly sendId: number; readonly approvalId: number }
   | {
       readonly type: "response";
       readonly id: number;

@@ -8,6 +8,8 @@ import type {
   SDKUserMessage,
   SettingSource,
   ToolCall,
+  ToolApprovalRequest,
+  ToolApprovalDecision,
 } from "@cursor/sdk";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
@@ -28,6 +30,8 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2RuntimeRequest,
+  type RuntimeRequestId,
   mcpServerVariableRecord,
   type ProviderInstanceId,
   type ServerProviderModel,
@@ -936,6 +940,40 @@ interface ActiveCursorTextStream {
   nextSegment: number;
 }
 
+function approvalDetails(request: ToolApprovalRequest) {
+  const reason = "reason" in request && request.reason ? "\n" + request.reason : "";
+  switch (request.kind) {
+    case "shell":
+      return {
+        kind: "command",
+        prompt: request.command + "\nWorking directory: " + request.workingDirectory + reason,
+      } as const;
+    case "write":
+      return {
+        kind: "file-change",
+        prompt:
+          (request.isNewFile ? "Create " : "Edit ") + request.path + reason + "\n" + request.diff,
+      } as const;
+    case "delete":
+      return { kind: "file-change", prompt: "Delete " + request.path } as const;
+    case "read":
+      return { kind: "file-read", prompt: "Read " + request.path + reason } as const;
+    case "mcp":
+      return {
+        kind: "permission",
+        prompt:
+          request.serverName +
+          " / " +
+          request.toolName +
+          reason +
+          "\n" +
+          JSON.stringify(request.args),
+      } as const;
+    default:
+      return undefined;
+  }
+}
+
 interface ActiveCursorTurn {
   readonly input: ProviderAdapter.ProviderAdapterTurnInput;
   readonly run: CursorAgentSdk.CursorAgentSdkRun;
@@ -1294,6 +1332,141 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               message: text,
             },
           });
+        });
+
+        const pendingApprovals = new Map<
+          RuntimeRequestId,
+          {
+            request: OrchestrationV2RuntimeRequest;
+            answer: Deferred.Deferred<ToolApprovalDecision>;
+          }
+        >();
+        let approvalSequence = 0;
+        const requestApproval = Effect.fnUntraced(function* (
+          context: ActiveCursorTurn,
+          operation: ToolApprovalRequest,
+        ) {
+          const details = approvalDetails(operation);
+          if (!details || context.finalized || context.interrupted) {
+            if (!details)
+              yield* emitNotice(
+                context,
+                "Cursor requested an unsupported operation. T3 denied it.",
+              );
+            return { kind: "rejected", reason: "Unsupported operation or inactive turn." } as const;
+          }
+          const driver = CursorAgentSdk.CURSOR_PROVIDER;
+          const nativeId =
+            "approval:" + ++approvalSequence + ":" + (operation.toolCallId ?? operation.kind);
+          const id = yield* idAllocator.allocate
+            .runtimeRequest({
+              driver,
+              providerTurnId: context.providerTurnId,
+              nativeRequestId: nativeId,
+            })
+            .pipe(Effect.orDie);
+          const answer = yield* Deferred.make<ToolApprovalDecision>();
+          const now = yield* DateTime.now;
+          const nodeId = idAllocator.derive.approvalNode({ requestId: id });
+          const nativeItemRef = { driver, nativeId, strength: "weak" as const };
+          const { threadId, runId, rootNodeId } = context.input;
+          const common = {
+            threadId,
+            runId,
+            providerThreadId: context.input.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            nativeItemRef,
+            startedAt: now,
+            completedAt: null,
+            status: "waiting" as const,
+          };
+          const request: OrchestrationV2RuntimeRequest = {
+            id,
+            nodeId,
+            providerTurnId: context.providerTurnId,
+            nativeRequestRef: nativeItemRef,
+            kind: details.kind,
+            status: "pending",
+            responseCapability: { type: "live", providerSessionId: input.providerSessionId },
+            createdAt: now,
+            resolvedAt: null,
+          };
+          const node: OrchestrationV2ExecutionNode = {
+            ...common,
+            id: nodeId,
+            parentNodeId: rootNodeId,
+            rootNodeId,
+            kind: "approval_request",
+            countsForRun: false,
+            runtimeRequestId: id,
+            checkpointScopeId: null,
+          };
+          const item: OrchestrationV2TurnItem = {
+            ...common,
+            id: idAllocator.derive.approvalTurnItem({ requestId: id }),
+            nodeId,
+            parentItemId: null,
+            ordinal: yield* resolveItemOrdinal(context, nativeId),
+            title: null,
+            updatedAt: now,
+            type: "approval_request",
+            requestId: id,
+            requestKind: details.kind,
+            prompt: details.prompt,
+            options: [
+              { decision: "accept", label: "Allow once" },
+              { decision: "decline", label: "Deny" },
+            ],
+          };
+          return yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              if (context.finalized || context.interrupted)
+                return { kind: "rejected", reason: "Turn stopped." } as const;
+              pendingApprovals.set(id, { request, answer });
+              yield* emitProviderEvent({
+                type: "runtime_request.updated",
+                driver,
+                threadId,
+                runtimeRequest: request,
+              });
+              yield* emitProviderEvent({ type: "node.updated", driver, node });
+              yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem: item });
+              const result = yield* restore(Deferred.await(answer)).pipe(Effect.exit);
+              pendingApprovals.delete(id);
+              const decision = result._tag === "Success" ? result.value : undefined;
+              const resolvedAt = yield* DateTime.now;
+              const cancelled = !decision || (decision.kind === "rejected" && decision.interrupt);
+              const status = cancelled ? ("cancelled" as const) : ("completed" as const);
+              yield* emitProviderEvent({
+                type: "runtime_request.updated",
+                driver,
+                threadId,
+                runtimeRequest: {
+                  ...request,
+                  status: cancelled ? "cancelled" : "resolved",
+                  resolvedAt,
+                  responseCapability: { type: "not_resumable", reason: "Cursor approval ended." },
+                  ...(!cancelled
+                    ? { decision: decision?.kind === "approved" ? "accept" : "decline" }
+                    : {}),
+                },
+              });
+              yield* emitProviderEvent({
+                type: "node.updated",
+                driver,
+                node: { ...node, completedAt: resolvedAt, status },
+              });
+              yield* emitProviderEvent({
+                type: "turn_item.updated",
+                driver,
+                turnItem: { ...item, completedAt: resolvedAt, updatedAt: resolvedAt, status },
+              });
+              return (
+                decision ??
+                ({ kind: "rejected", reason: "Turn stopped.", interrupt: true } as const)
+              );
+            }),
+          );
         });
 
         const resolvePlanId = Effect.fnUntraced(function* (
@@ -2463,6 +2636,21 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 yield* emitToolArtifacts({ active, completed });
               }
               if (completed) {
+                const message =
+                  nestedString(toolCall.result, ["error", "message"]) ??
+                  nestedString(toolCall.result, ["permissionDenied", "message"]);
+                if (
+                  message &&
+                  /cannot request interactive approval|permission denied|blocked by policy|approval unavailable|sandbox denied/i.test(
+                    message,
+                  )
+                ) {
+                  const path = nestedString(toolCall.args, ["path"]);
+                  yield* emitNotice(
+                    context,
+                    `Cursor blocked ${toolCall.type}${path ? " " + path : ""}. No approval was opened for this operation. ${message}`,
+                  );
+                }
                 context.tools.delete(update.callId);
               }
             }
@@ -2657,6 +2845,14 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             return;
           }
           input.context.finalized = true;
+          for (const pending of pendingApprovals.values()) {
+            if (pending.request.providerTurnId === input.context.providerTurnId)
+              yield* Deferred.succeed(pending.answer, {
+                kind: "rejected",
+                reason: "Turn ended.",
+                interrupt: true,
+              });
+          }
           const completedAt = yield* DateTime.now;
           for (const tool of input.context.tools.values()) {
             yield* emitToolArtifacts({
@@ -3110,6 +3306,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             }
             const pendingUpdates: Array<InteractionUpdate> = [];
             let context: ActiveCursorTurn | null = null;
+            const ready = yield* Deferred.make<ActiveCursorTurn>();
             let starting = true;
             // The message depends on which servers run, so a retry without blocked servers rebuilds it.
             const sendWithout = Effect.fnUntraced(function* (blocked: ReadonlySet<string>) {
@@ -3169,6 +3366,16 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                       ? {}
                       : { mcpServers: turnMcpServers }),
                   },
+                  ...(turnInput.runtimePolicy.approvalPolicy !== "never" &&
+                  turnInput.runtimePolicy.runtimeMode !== "full-access" &&
+                  turnInput.runtimePolicy.interactionMode !== "plan"
+                    ? {
+                        onApproval: (operation: ToolApprovalRequest) =>
+                          Deferred.await(ready).pipe(
+                            Effect.flatMap((turn) => requestApproval(turn, operation)),
+                          ),
+                      }
+                    : {}),
                   onDelta: (update) => {
                     if (context === null) {
                       return Effect.sync(() => {
@@ -3302,6 +3509,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               status: "active",
               updatedAt: startedAt,
             });
+            yield* Deferred.succeed(ready, context);
             if (noticeServers.length > 0) {
               yield* emitNotice(context, cursorBlockedMcpServersNotice(noticeServers));
             }
@@ -3699,17 +3907,34 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 ),
               ),
           ),
-          respondToRuntimeRequest: (requestInput) =>
-            Effect.fail(
-              new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+          respondToRuntimeRequest: Effect.fn("CursorAdapter.respondToRuntimeRequest")(function* (
+            response: ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput,
+          ) {
+            const pending = pendingApprovals.get(response.requestId);
+            const { decision } = response;
+            if (
+              pending &&
+              (decision === "accept" || decision === "decline" || decision === "cancel")
+            ) {
+              const result: ToolApprovalDecision =
+                decision === "accept"
+                  ? { kind: "approved" }
+                  : {
+                      kind: "rejected",
+                      reason: response.feedback?.trim() || "User denied this operation.",
+                      interrupt: decision === "cancel",
+                    };
+              if (yield* Deferred.succeed(pending.answer, result)) return;
+            }
+            return yield* new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+              driver: CursorAgentSdk.CURSOR_PROVIDER,
+              requestId: response.requestId,
+              cause: new ProviderAdapter.ProviderAdapterProtocolError({
                 driver: CursorAgentSdk.CURSOR_PROVIDER,
-                requestId: requestInput.requestId,
-                cause: new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver: CursorAgentSdk.CURSOR_PROVIDER,
-                  detail: "Cursor Agent SDK does not expose interactive approval requests.",
-                }),
+                detail: "Cursor requires a live, single-operation approval.",
               }),
-            ),
+            });
+          }),
           readThreadSnapshot: Effect.fn("CursorAdapter.readThreadSnapshot")(
             function* (snapshotInput) {
               const requestedAgentId = nativeThreadId(snapshotInput.providerThread);
@@ -3759,7 +3984,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                   updatedAt: now,
                 },
                 messages: projectedMessages,
-                runtimeRequests: [],
+                runtimeRequests: [...pendingApprovals.values()].map((entry) => entry.request),
                 providerPayload: {
                   agentId: requestedAgentId,
                   messages,

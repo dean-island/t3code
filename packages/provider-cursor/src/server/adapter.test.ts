@@ -1937,6 +1937,50 @@ describe("CursorAdapter", () => {
       }).pipe(Effect.scoped, Effect.provide(CURSOR_TEST_LAYER)),
   );
 
+  it.effect("routes concurrent Cursor approvals independently and rejects broader grants", () =>
+    Effect.gen(function* () {
+      const { thread, harness } = yield* openCursorHarness({
+        runtimePolicy: { runtimeMode: "auto" },
+        onSend: ({ agentId, runId, input }) =>
+          Effect.succeed({
+            agentId,
+            runId,
+            cancel: Effect.void,
+            wait: Effect.gen(function* () {
+              const answers = yield* Effect.all(
+                [
+                  input.onApproval!({ kind: "read", path: "/outside/source" }),
+                  input.onApproval!({
+                    kind: "shell",
+                    command: "make test",
+                    workingDirectory: "/work",
+                  }),
+                ],
+                { concurrency: "unbounded" },
+              );
+              assert.deepEqual(answers, [
+                { kind: "approved" },
+                { kind: "rejected", reason: "skip tests", interrupt: false },
+              ]);
+              return cursorRunResult("finished", { id: runId });
+            }),
+          }),
+      });
+      const turn = yield* thread.startTurn("Check the project.");
+      const read = yield* turn.awaitRequest((request) => request.kind === "file-read");
+      const shell = yield* turn.awaitRequest((request) => request.kind === "command");
+      assert.isTrue(
+        Exit.isFailure(
+          yield* Effect.exit(turn.respond({ requestId: shell.id, decision: "acceptAlways" })),
+        ),
+      );
+      yield* turn.respond({ requestId: shell.id, decision: "decline", feedback: "skip tests" });
+      yield* turn.respond({ requestId: read.id, decision: "accept" });
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      yield* harness.assertCanonicalInvariants();
+    }).pipe(Effect.scoped, Effect.provide(CURSOR_TEST_LAYER)),
+  );
+
   it.effect(
     "rewrites skills on live steers and returns a decline without waiting for completion",
     () =>
