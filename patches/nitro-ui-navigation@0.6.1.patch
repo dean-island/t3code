@@ -101,7 +101,7 @@ index 4f57d30cf4068244b6e737486e198e021a1b5325..1cb27e23e72fced648035a3b6c324a3d
  
    @available(iOS 18, *)
 diff --git a/Sources/NitroUINavigation/HybridNavigationSplit.swift b/Sources/NitroUINavigation/HybridNavigationSplit.swift
-index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40aec9179f44 100644
+index c226d16550bdb66acfe23c318cd2719a58445beb..ec63957625a35e5cdb23a319c30faaece16684c3 100644
 --- a/Sources/NitroUINavigation/HybridNavigationSplit.swift
 +++ b/Sources/NitroUINavigation/HybridNavigationSplit.swift
 @@ -47,6 +47,7 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
@@ -285,7 +285,24 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
      let currentListeners = Array(collapsedListeners.values)
      for listener in currentListeners {
        do {
-@@ -374,6 +441,7 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -334,11 +401,15 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+     }
+     if updatesControllersSoon { return }
+     updatesControllersSoon = true
+-    DispatchQueue.main.async { [weak self] in
++    // Ahead of Core Animation's commit for this turn, not on the next one: the commit has already
++    // emptied the closing screen's list cells, which would otherwise draw while the next turn lays out the new screen.
++    let activities = CFRunLoopActivity.beforeWaiting.rawValue | CFRunLoopActivity.exit.rawValue
++    let observer = CFRunLoopObserverCreateWithHandler(nil, activities, false, 0) { [weak self] _, _ in
+       guard let self else { return }
+       updatesControllersSoon = false
+       updateControllers(animated: isInWindow)
+     }
++    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+   }
+ 
+   private func updateControllers(animated: Bool) {
+@@ -374,6 +445,7 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
      if animated, !isCollapsed, !details.isEmpty, detail.last !== shownDetail, splitController.displayMode == .oneOverSecondary {
        splitController.hide(.primary)
      }
@@ -293,7 +310,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    }
  
    private func setControllers(_ controllers: [UIViewController], in column: SplitColumn, animated: Bool) {
-@@ -384,6 +452,35 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -384,6 +456,35 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
      column.navigation.setViewControllers(controllers, animated: animated)
    }
  
@@ -329,7 +346,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    private func didShow(in column: SplitColumn) {
      let count = column.navigation.viewControllers.count
      let removedCount = column.expectedCount - count
-@@ -413,15 +510,62 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -413,15 +514,62 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
      }
    }
  
@@ -395,7 +412,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
        }
        return
      }
-@@ -437,12 +581,122 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -437,12 +585,122 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
    }
  
    private func didHideInspector() {
@@ -521,7 +538,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    // The user closed the inspector. React hears of it here and hides it as well.
    private func didCloseInspector() {
      showsInspectorColumn = false
-@@ -457,14 +711,203 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -457,14 +715,203 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
      }
    }
  
@@ -725,7 +742,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    // A layout can be one of several in a row, and React must not change the split in the middle of one.
    private func reportDisplayModeSoon() {
      if reportsDisplayModeSoon { return }
-@@ -477,9 +920,12 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -477,9 +924,12 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
    }
  
    private func reportDisplayMode() {
