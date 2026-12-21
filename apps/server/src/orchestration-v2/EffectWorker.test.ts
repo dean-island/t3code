@@ -5,6 +5,7 @@ import {
   CommandId,
   ProviderInstanceId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -500,3 +501,19 @@ it.effect("terminalizes a process-bound claim when success settlement fails", ()
     }
   }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
 );
+
+it("does not retry a steer whose acknowledgement was lost", () => {
+  for (const deliveryUnknown of [true, false]) {
+    const error = new EffectWorker.OrchestrationEffectExecutionError({
+      effectId: "steer-timeout",
+      effectType: "provider-turn.steer",
+      cause: new ProviderTurnControlService.ProviderTurnControlError({
+        threadId,
+        operation: "steer",
+        providerTurnId: ProviderTurnId.make("turn"),
+        deliveryUnknown,
+      }),
+    });
+    assert.equal(EffectWorker.isUnacknowledgedSteer(Cause.fail(error)), deliveryUnknown);
+  }
+});

@@ -2,6 +2,8 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { Quiescence } from "@t3tools/shared/Quiescence";
 import {
   MessageId,
+  EventId,
+  TurnItemId,
   type ModelSelection,
   type NodeId,
   ProviderSessionId,
@@ -11,7 +13,7 @@ import {
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -35,6 +37,7 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     operation: Schema.Literals(["interrupt", "restart", "steer"]),
     providerTurnId: ProviderTurnId,
     turnCompleted: Schema.optional(Schema.Boolean),
+    deliveryUnknown: Schema.optional(Schema.Boolean),
     steerDeclined: Schema.optional(Schema.Boolean),
     /** The provider never confirmed the stop; Force stop is the way out. */
     unresponsive: Schema.optional(Schema.Boolean),
@@ -471,16 +474,59 @@ export const layer: Layer.Layer<
               // Preserve that distinction through the completion race and never replay it.
               Effect.timeoutOrElse({
                 duration: "10 seconds",
-                orElse: () =>
-                  Effect.fail(
-                    new ProviderTurnControlError({
-                      threadId: input.threadId,
-                      operation: "steer",
-                      providerTurnId: input.providerTurnId,
-                      cause:
-                        "No steering acknowledgement after 10 seconds. Delivery is unknown. Check the turn before resending.",
-                    }),
-                  ),
+                orElse: Effect.fn("ProviderTurnControlService.steerTimeout")(function* () {
+                  const at = yield* DateTime.now;
+                  const detail =
+                    "No steering acknowledgement after 10 seconds. Delivery is unknown. Check the turn before resending.";
+                  const id = `steer-timeout:${input.messageId}`;
+                  yield* eventSink
+                    .writeWithEffects({
+                      events: [
+                        {
+                          id: EventId.make(id),
+                          type: "turn-item.updated",
+                          threadId: input.threadId,
+                          runId: run.id,
+                          nodeId: loaded.providerTurn.nodeId,
+                          providerInstanceId: run.providerInstanceId,
+                          occurredAt: at,
+                          payload: {
+                            id: TurnItemId.make(id),
+                            threadId: input.threadId,
+                            runId: run.id,
+                            nodeId: loaded.providerTurn.nodeId,
+                            providerThreadId: input.providerThreadId,
+                            providerTurnId: input.providerTurnId,
+                            nativeItemRef: null,
+                            parentItemId: null,
+                            ordinal: run.ordinal * 100 + 96,
+                            status: "completed",
+                            title: "Steering delivery unknown",
+                            startedAt: at,
+                            completedAt: at,
+                            updatedAt: at,
+                            type: "system_notice",
+                            level: "warning",
+                            message: detail,
+                          },
+                        },
+                      ],
+                      effects: [],
+                    })
+                    .pipe(
+                      Effect.ignoreCause({
+                        log: true,
+                        message: "Could not record steering timeout",
+                      }),
+                    );
+                  return yield* new ProviderTurnControlError({
+                    threadId: input.threadId,
+                    operation: "steer",
+                    providerTurnId: input.providerTurnId,
+                    deliveryUnknown: true,
+                    cause: detail,
+                  });
+                }),
               }),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
