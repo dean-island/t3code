@@ -165,10 +165,31 @@ class SwitchTest(unittest.TestCase):
             + ' --input-type=module -e const baseUrl = "file:///Applications/T3%20Code%20(Beta).app/Contents/Resources/app.asar/apps/server/dist/native-Ab_c-D.mjs";'
         )
         with patch.object(t, "run", return_value=cmd):
-            self.assertTrue(t.native_worker(43, proc, 42, path))
-            self.assertFalse(t.native_worker(43, proc, 1, path))
+            self.assertTrue(t.backend_worker(43, proc, 42, path))
+            self.assertFalse(t.backend_worker(43, proc, 1, path))
         with patch.object(t, "run", return_value=path + " bin.mjs"):
-            self.assertFalse(t.native_worker(43, proc, 42, path))
+            self.assertFalse(t.backend_worker(43, proc, 42, path))
+
+    def test_cursor_sdk_worker_requires_exact_command_and_owner(self):
+        for app in (t.LOCAL, t.OFFICIAL):
+            path = str(t.executable(app))
+            proc = (os.getuid(), 42, "start", path)
+            entry = app / "Contents/Resources/app.asar/apps/server/dist/bin.mjs"
+            cmd = f"{path} {entry} __cursor-sdk-worker"
+            with patch.object(t, "run", return_value=cmd):
+                self.assertTrue(t.backend_worker(43, proc, 42, path))
+                self.assertFalse(t.backend_worker(43, proc, 1, path))
+                self.assertFalse(
+                    t.backend_worker(43, (os.getuid() + 1, 42, "start", path), 42, path)
+                )
+                self.assertFalse(t.backend_worker(43, proc, 42, path + " other"))
+            for other in (
+                cmd + " --extra",
+                cmd.replace(str(entry), "/tmp/bin.mjs"),
+                f"{path} {entry} status",
+            ):
+                with patch.object(t, "run", return_value=other):
+                    self.assertFalse(t.backend_worker(43, proc, 42, path))
 
     def test_keychain_warning(self):
         with (

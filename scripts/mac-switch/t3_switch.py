@@ -181,18 +181,22 @@ def processes():
     return result
 
 
-def native_worker(pid, proc, server, path):
+def backend_worker(pid, proc, server, path):
     uid, parent, _, exe = proc
     if (uid, parent, exe) != (os.getuid(), server, path):
         return False
     app = Path(path).parents[2]
-    dist = (app / "Contents/Resources/app.asar/apps/server/dist").as_uri()
+    server_dist = app / "Contents/Resources/app.asar/apps/server/dist"
+    dist = server_dist.as_uri()
     dist = dist.replace("%28", "(").replace("%29", ")")
     prefix = f'{path} --input-type=module -e const baseUrl = "{dist}/native-'
     try:
         command = run("/bin/ps", "-ww", "-p", str(pid), "-o", "command=")
     except subprocess.CalledProcessError:
         raise Busy("Process changed during inspection. Retry.") from None
+    # The packaged backend also runs Cursor in a child Electron process.
+    if command == f"{path} {server_dist}/bin.mjs __cursor-sdk-worker":
+        return True
     return command.startswith(prefix) and bool(
         re.match(r'[\w-]+\.mjs";', command[len(prefix) :])
     )
@@ -211,7 +215,7 @@ def owner():
     uid, gui, _, path = procs[server]
     if (
         any(
-            not native_worker(pid, procs[pid], server, path)
+            not backend_worker(pid, procs[pid], server, path)
             for pid in procs.keys() - {gui, server}
         )
         or gui not in procs
@@ -555,12 +559,13 @@ def rebuild():
     install()
 
 
-def install():
+def install(*, expected_head=None):
     candidate = STATE / "candidate"
     require(candidate.resolve() == candidate, "Unexpected candidate path")
     pair = json.loads((candidate / "pair.json").read_text())
     require(
-        pair == pair_for(candidate / LOCAL.name, git("rev-parse", "HEAD")),
+        pair
+        == pair_for(candidate / LOCAL.name, expected_head or git("rev-parse", "HEAD")),
         "Rebuild the current checkout",
     )
     local_idle()
