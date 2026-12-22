@@ -111,6 +111,7 @@ class SwitchTest(unittest.TestCase):
         self.enterContext(patch.object(t, "validated_pair", return_value="pair"))
         self.enterContext(patch.object(t, "check_profile"))
         self.enterContext(patch.object(t, "backup"))
+        self.enterContext(patch.object(t, "warn_keychain"))
 
     def test_dry_run(self):
         self.prepare()
@@ -155,3 +156,41 @@ class SwitchTest(unittest.TestCase):
                 t.switch(t.LOCAL, False)
             quit_app.assert_called_once()
         self.assertFalse(t.CURRENT.is_symlink())
+
+    def test_native_worker(self):
+        path = str(t.executable(t.OFFICIAL))
+        proc = (os.getuid(), 42, "start", path)
+        cmd = (
+            path
+            + ' --input-type=module -e const baseUrl = "file:///Applications/T3%20Code%20(Beta).app/Contents/Resources/app.asar/apps/server/dist/native-Ab_c-D.mjs";'
+        )
+        with patch.object(t, "run", return_value=cmd):
+            self.assertTrue(t.native_worker(43, proc, 42, path))
+            self.assertFalse(t.native_worker(43, proc, 1, path))
+        with patch.object(t, "run", return_value=path + " bin.mjs"):
+            self.assertFalse(t.native_worker(43, proc, 42, path))
+
+    def test_keychain_warning(self):
+        with (
+            patch.object(t.sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=["n", "yes"]) as prompt,
+        ):
+            with self.assertRaises(t.Busy):
+                t.warn_keychain()
+            t.warn_keychain()
+            t.warn_keychain()
+            self.assertEqual(prompt.call_count, 2)
+
+    def test_rebuild_while_official_runs(self):
+        t.processes.return_value = {
+            1: (os.getuid(), 0, "start", str(t.executable(t.OFFICIAL)))
+        }
+        t.local_idle()
+        t.processes.return_value[2] = (
+            os.getuid(),
+            1,
+            "start",
+            str(t.executable(t.LOCAL)),
+        )
+        with self.assertRaises(t.Busy):
+            t.local_idle()

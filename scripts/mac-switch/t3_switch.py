@@ -106,16 +106,17 @@ def check_db(path, manifest, idle):
             )
         ]
         require(recorded == manifest, "Migration history mismatch")
-        if idle:
-            for table, states in [
-                ("runs", ("preparing", "queued", "starting", "running", "waiting")),
-                ("runtime_requests", ("pending",)),
-            ]:
-                if db.execute(
-                    f"select 1 from orchestration_v2_projection_{table} where status in ({','.join('?' for _ in states)}) limit 1",
-                    states,
-                ).fetchone():
-                    raise Busy("Finish active runs and pending requests first")
+        runs, pending = db.execute("""
+            SELECT (SELECT count(*) FROM orchestration_v2_projection_runs
+                WHERE status IN ('preparing','queued','starting','running','waiting')),
+                (SELECT count(*) FROM orchestration_v2_projection_runtime_requests
+                WHERE status='pending')
+        """).fetchone()
+        if idle and (runs or pending):
+            raise Busy(
+                f"Finish active runs ({runs}) and pending requests ({pending}) before switching."
+            )
+        return runs, pending
 
 
 def locked():
@@ -145,6 +146,23 @@ def processes():
     return result
 
 
+def native_worker(pid, proc, server, path):
+    uid, parent, _, exe = proc
+    if (uid, parent, exe) != (os.getuid(), server, path):
+        return False
+    app = Path(path).parents[2]
+    dist = (app / "Contents/Resources/app.asar/apps/server/dist").as_uri()
+    dist = dist.replace("%28", "(").replace("%29", ")")
+    prefix = f'{path} --input-type=module -e const baseUrl = "{dist}/native-'
+    try:
+        command = run("/bin/ps", "-ww", "-p", str(pid), "-o", "command=")
+    except subprocess.CalledProcessError:
+        raise Busy("Process changed during inspection. Retry.") from None
+    return command.startswith(prefix) and bool(
+        re.match(r'[\w-]+\.mjs";', command[len(prefix) :])
+    )
+
+
 def owner():
     procs = processes()
     if not procs and not locked() and not RUNTIME.exists():
@@ -157,7 +175,10 @@ def owner():
         raise Busy("External or orphan server")
     uid, gui, _, path = procs[server]
     if (
-        set(procs) != {gui, server}
+        any(
+            not native_worker(pid, procs[pid], server, path)
+            for pid in procs.keys() - {gui, server}
+        )
         or gui not in procs
         or procs[gui][3] != path
         or {uid, procs[gui][0]} != {os.getuid()}
@@ -183,7 +204,7 @@ def owner():
         next(a for a in APPS.values() if str(executable(a)) == path),
         gui,
         server,
-        procs,
+        {gui: procs[gui], server: procs[server]},
     )
 
 
@@ -322,12 +343,26 @@ def pair_for(app, commit):
 def validated_pair():
     pair = json.loads((STATE / "pair.json").read_text())
     require(pair_for(LOCAL, pair["head"]) == pair, "Changed build pair")
-    key = pair_id(pair)
-    require(
-        (STATE / "acceptance.txt").read_text().strip() == key,
-        "Isolated account acceptance required",
+    return pair_id(pair)
+
+
+def warn_keychain():
+    marker = STATE / "keychain-warning-seen"
+    if (
+        marker.is_file()
+        and not marker.is_symlink()
+        and marker.read_text() == "acknowledged"
+    ):
+        return
+    print(
+        "The local app is ad hoc signed. macOS may prompt for Keychain access or require you to sign in again. The profile backup excludes Keychain."
     )
-    return key
+    if not sys.stdin.isatty() or input(
+        "Continue with this shared profile? [y/N] "
+    ).strip().lower() not in ("y", "yes"):
+        raise Busy("Switch cancelled before quitting T3.")
+    with marker.open("x") as f:
+        f.write("acknowledged")
 
 
 def selected():
@@ -365,7 +400,7 @@ def switch(target, dry):
     )
     require(
         (STATE / "pair.json").is_file(),
-        "No validated pair. Stage and test the local build first.",
+        "Run t3-switch rebuild first.",
     )
     key = validated_pair()
     check_profile()
@@ -375,6 +410,8 @@ def switch(target, dry):
         not any(k.startswith(("T3CODE_", "ELECTRON_")) for k in os.environ),
         "Run from a clean external terminal",
     )
+    if target == LOCAL:
+        warn_keychain()
     if current and current[0] != target:
         require(owner() == current, "Process identity changed")
         # Target a PID directly. Both apps have the same bundle identifier.
@@ -417,7 +454,11 @@ def switch(target, dry):
 def status():
     print("Selected", selected())
     try:
-        print("Active (app, GUI, backend)", (owner() or ("none",))[:3])
+        active = owner()
+        print(
+            "Active",
+            f"{active[0]} (GUI {active[1]}, backend {active[2]})" if active else "none",
+        )
     except Busy as e:
         print("Owner uncertain:", e)
     print("Profile", DATA, CHROME)
@@ -427,17 +468,21 @@ def status():
         else:
             print(app, "absent")
     print("Latest backup", max(STATE.glob("backup-*/verified.json"), default="none"))
-    check_db(DB, migrations(), False)
+    runs, pending = check_db(DB, migrations(), False)
+    print(f"Active runs {runs}, pending requests {pending}")
     print("Migration history matches", BASE[:12])
-    if (STATE / "candidate/pair.json").exists():
-        print(
-            "Staged candidate",
-            pair_id(json.loads((STATE / "candidate/pair.json").read_text())),
-        )
     if (STATE / "pair.json").exists():
-        print("Validated pair", validated_pair())
+        validated_pair()
+        print("Builds verified. Switch with t3-switch local or t3-switch official.")
     else:
-        print("No accepted local build installed")
+        print("Run t3-switch rebuild to build and install the fork.")
+
+
+def local_idle():
+    if any(proc[3] == str(executable(LOCAL)) for proc in processes().values()):
+        raise Busy(
+            "Local build in use. Run t3-switch official and close local CLI sessions first."
+        )
 
 
 def rebuild():
@@ -472,10 +517,10 @@ def rebuild():
             )
             (STATE / "candidate").rename(STATE / f"candidate-{time.time_ns()}")
         candidate.rename(STATE / "candidate")
-        print("Staged for isolated account tests", STATE / "candidate", pair_id(pair))
+    install()
 
 
-def install(report):
+def install():
     candidate = STATE / "candidate"
     require(candidate.resolve() == candidate, "Unexpected candidate path")
     pair = json.loads((candidate / "pair.json").read_text())
@@ -483,55 +528,29 @@ def install(report):
         pair == pair_for(candidate / LOCAL.name, git("rev-parse", "HEAD")),
         "Rebuild the current checkout",
     )
-    key = pair_id(pair)
-    result = json.loads(report.read_text())
-    require(
-        result["pair"] == key
-        and result["test_uid"] != os.getuid()
-        and result["test_uid"] > 0
-        and all(
-            result[field] is True
-            for field in (
-                "keychain",
-                "denial",
-                "auth",
-                "roundtrip",
-                "restore",
-                "single_writer",
-                "updater",
-                "ten_cycles",
-            )
-        ),
-        "Isolated account tests incomplete",
-    )
+    local_idle()
     require(not LOCAL.is_symlink(), "Unexpected local bundle link")
     if LOCAL.exists():
         old = json.loads((STATE / "pair.json").read_text())
         require(fingerprint(LOCAL) == old["local"], "Unknown local bundle")
-    require(owner() is None, "Quit T3 before installing")
-    check_profile()
+    check_db(DB, migrations(), False)
     with tempfile.TemporaryDirectory(dir=LOCAL.parent) as tmp:
         new = Path(tmp) / LOCAL.name
         run("ditto", candidate / LOCAL.name, new)
         require(
-            fingerprint(new) == pair["local"] and owner() is None,
+            fingerprint(new) == pair["local"],
             "Staging mismatch or owner changed",
         )
+        local_idle()
         previous = LOCAL.parent / f".t3-previous-{time.time_ns()}.app"
         if LOCAL.exists():
             LOCAL.rename(previous)
         try:
             new.rename(LOCAL)
             require(fingerprint(LOCAL) == pair["local"], "Install mismatch")
-            for file, content in [
-                ("pair.json", json.dumps(pair)),
-                ("acceptance.txt", key),
-            ]:
-                with tempfile.NamedTemporaryFile(
-                    dir=STATE, mode="w", delete=False
-                ) as f:
-                    f.write(content)
-                os.replace(f.name, STATE / file)
+            with tempfile.NamedTemporaryFile(dir=STATE, mode="w", delete=False) as f:
+                json.dump(pair, f)
+            os.replace(f.name, STATE / "pair.json")
         except BaseException:
             if LOCAL.exists() and not new.exists():
                 LOCAL.rename(new)
@@ -542,16 +561,27 @@ def install(report):
 
 
 def main():
-    original = Path.cwd()
     os.chdir(ROOT)
     os.umask(0o077)
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "action",
-        choices=["status", "official", "local", "launch", "rebuild", "install"],
+    parser = argparse.ArgumentParser(
+        prog="t3-switch",
+        description="Manage official and local T3 builds on one profile.",
     )
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--report", type=Path)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name, help_text in {
+        "status": "Show selection, running processes, versions and backup",
+        "rebuild": "Build the current commit and install it without switching",
+        "local": "Switch to the local fork",
+        "official": "Switch back to the official app",
+        "launch": "Open the selected build",
+    }.items():
+        sub = commands.add_parser(name, help=help_text, description=help_text)
+        if name != "status":
+            sub.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="Check prerequisites without changing anything",
+            )
     args = parser.parse_args()
     require(
         os.getuid() != 0 and sys.platform == "darwin",
@@ -561,8 +591,9 @@ def main():
     if args.action == "status":
         return status()
     if args.dry_run:
-        if args.action in ("rebuild", "install"):
-            print("Would", args.action, git("rev-parse", "HEAD"), STATE / "candidate")
+        if args.action == "rebuild":
+            local_idle()
+            print("Would build", git("rev-parse", "HEAD"), "and install", LOCAL)
             return
         return switch(APPS.get(args.action, selected()), True)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -575,12 +606,9 @@ def main():
     ) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == "rebuild":
+            local_idle()
             return rebuild()
         require("T3CODE_THREAD_ID" not in os.environ, "Use an external terminal")
-        if args.action == "install":
-            if args.report is None:
-                parser.error("--report required")
-            return install(original / args.report)
         switch(APPS.get(args.action, selected()), False)
 
 
