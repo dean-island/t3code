@@ -5,6 +5,7 @@ import { memo } from "react";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useAtomValue } from "@effect/atom-react";
+import { isLocalDesktopBuild } from "../../env";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
 import { shortcutLabelForCommand } from "../../keybindings";
@@ -324,6 +325,13 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           ) : null}
         </>
       )}
+      {isLocalDesktopBuild ? (
+        <SidebarMenuItem className="@container/build flex w-11 min-w-0 items-center">
+          <Badge size="sm" variant="info" className="@max-[2.5rem]/build:hidden">
+            <T>Local</T>
+          </Badge>
+        </SidebarMenuItem>
+      ) : null}
       <SidebarThreadUndoNotice />
       <SidebarUpdatePill />
       <SidebarHostPressureWarning />
