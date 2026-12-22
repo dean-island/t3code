@@ -91,10 +91,45 @@ def migrations():
     return entries
 
 
+@contextlib.contextmanager
 def readonly(path):
-    return contextlib.closing(
-        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
-    )
+    # A clean shutdown removes the WAL. Some SQLite builds then fail on
+    # the first read in mode=ro. Only a private, stable copy can be immutable.
+    with contextlib.ExitStack() as stack:
+        try:
+            uri = path.as_uri() + "?mode=ro"
+            if path != OWNER:
+                before = path.stat()
+                with path.open("rb") as f:
+                    header = f.read(20)
+                wal = path.with_name(path.name + "-wal")
+                journal = path.with_name(path.name + "-journal")
+                if (
+                    header[18:20] == b"\x02\x02"
+                    and not wal.exists()
+                    and not journal.exists()
+                ):
+                    tmp = stack.enter_context(tempfile.TemporaryDirectory())
+                    copy = Path(tmp) / "snapshot.sqlite"
+                    shutil.copyfile(path, copy)
+                    after = path.stat()
+                    if (
+                        wal.exists()
+                        or journal.exists()
+                        or not os.path.samestat(before, after)
+                        or before.st_mtime_ns != after.st_mtime_ns
+                        or before.st_size != after.st_size
+                    ):
+                        raise Busy(f"Database changed while copying {path}")
+                    uri = copy.as_uri() + "?mode=ro&immutable=1"
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+                yield db
+        except sqlite3.Error as error:
+            if path == OWNER:
+                raise
+            raise ValueError(
+                f"SQLite error reading {path} ({getattr(error, 'sqlite_errorname', 'unknown')}): {error}"
+            ) from error
 
 
 def check_db(path, manifest, idle):

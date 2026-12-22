@@ -194,3 +194,42 @@ class SwitchTest(unittest.TestCase):
         )
         with self.assertRaises(t.Busy):
             t.local_idle()
+
+    def close_checkpointed_db(self):
+        # macOS can retain empty sidecars after close. Reproduce the packaged server shutdown.
+        self.assertEqual(
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0)
+        )
+        self.db.close()
+        for suffix in ("-wal", "-shm"):
+            Path(str(t.DB) + suffix).unlink(missing_ok=True)
+
+    def test_clean_shutdown_wal(self):
+        self.close_checkpointed_db()
+        self.assertFalse(Path(str(t.DB) + "-wal").exists())
+        self.assertEqual(t.check_db(t.DB, t.migrations(), True), (0, 0))
+        t.backup("closed")
+        self.assertFalse(Path(str(t.DB) + "-wal").exists())
+        backup = next(t.STATE.glob("backup-*/userdata/statev2.sqlite"))
+        with t.readonly(backup) as db:
+            self.assertEqual(
+                db.execute("select body from messages").fetchone(), ("uncheckpointed",)
+            )
+
+    def test_writer_during_closed_copy(self):
+        self.close_checkpointed_db()
+        original = t.shutil.copyfile
+
+        def copy(src, dst):
+            original(src, dst)
+            Path(str(src) + "-wal").touch()
+
+        with patch.object(t.shutil, "copyfile", side_effect=copy):
+            with self.assertRaises(t.Busy):
+                t.check_db(t.DB, t.migrations(), True)
+
+    def test_failed_query_identifies_database(self):
+        broken = self.root / "broken.sqlite"
+        broken.write_text("not a valid database")
+        with self.assertRaisesRegex(ValueError, "broken.sqlite"):
+            t.check_db(broken, t.migrations(), False)
