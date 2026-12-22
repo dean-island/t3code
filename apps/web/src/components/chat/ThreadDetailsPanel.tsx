@@ -39,6 +39,7 @@ import {
   THREAD_DETAILS_ITEMS,
   type ThreadDetailsBlockId,
 } from "./threadDetailsItems";
+import { ThreadArtifacts } from "./ThreadArtifacts";
 import { ThreadDetailsBlocks } from "./ThreadDetailsBlocks";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
@@ -360,6 +361,12 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
+              {props.isServerThread && !props.draftId ? (
+                <ThreadArtifacts
+                  key={JSON.stringify([props.environmentId, props.threadId])}
+                  threadRef={activeThreadRef}
+                />
+              ) : null}
               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
 
               {/* Shown only when no section above has content, so an emptied card can be refilled. */}

@@ -25,6 +25,8 @@ const state = vi.hoisted(() => ({
   folder: "",
   pullRequests: [] as unknown[],
   issues: [] as unknown[],
+  artifactText: "",
+  openArtifact: vi.fn(async () => {}),
   configLoaded: true,
   configAtom: null as unknown,
   hasServerThread: true,
@@ -73,6 +75,8 @@ vi.mock(import("~/components/files/projectFilesQueryState"), async (importOrigin
   };
 });
 
+vi.mock("~/browser/useOpenLink", () => ({ useOpenLink: () => state.openArtifact }));
+
 vi.mock(import("~/state/entities"), async (importOriginal) => {
   const threadShell = (ref: unknown) =>
     ref === null || !state.hasServerThread
@@ -100,6 +104,26 @@ vi.mock(import("~/state/entities"), async (importOriginal) => {
             scripts: [],
           }) as never,
     useProjects: (() => []) as never,
+    useQuietThreadProjection: (() => ({
+      projection: {
+        checkpointScopes: [],
+        thread: { lineage: {} },
+        runs: [],
+        visibleTurnItems: [],
+        turnItems: [],
+        providerThreads: [],
+        runtimeRequests: [],
+        subagents: [],
+        nodes: [],
+        providerTurns: [],
+        contextTransfers: [],
+        providerSessions: [],
+        attempts: [],
+        plans: [],
+        checkpoints: [],
+        messages: [{ role: "assistant", streaming: false, text: state.artifactText }],
+      },
+    })) as never,
     useQuietThreadShell: threadShell as never,
     readThreadShell: threadShell as never,
     useThreadIssueLinks: (() => state.issues) as never,
@@ -469,4 +493,25 @@ it("lists a linked issue when the project root is not a repository", async () =>
   await expect
     .element(page.getByRole("link", { name: "Issue PROJ-7: Linked from a plain folder" }))
     .toBeInTheDocument();
+});
+
+it("opens an artifact in the app or system browser and retains pins beyond loaded history", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  const url = "https://claude.ai/artifact/Example123";
+  state.artifactText = `[Example](${url})`;
+  {
+    await using _screen = await render(<Panel fixture={fixture} />);
+    await page.getByRole("button", { name: "Example", exact: true }).click();
+    expect(state.openArtifact).toHaveBeenCalledWith(url, { preference: "app" });
+    await page.getByRole("button", { name: "Open in system browser" }).click();
+    expect(state.openArtifact).toHaveBeenCalledWith(url, { preference: "system" });
+    await page.getByRole("button", { name: "Pin artifact", exact: true }).click();
+    await expect.element(page.getByRole("button", { name: "Unpin artifact" })).toBeInTheDocument();
+  }
+  state.artifactText = "";
+  await using _screen = await render(<Panel fixture={fixture} />);
+  await page.getByRole("button", { name: "Unpin artifact" }).click();
+  await expect
+    .element(page.getByRole("button", { name: "Example", exact: true }))
+    .not.toBeInTheDocument();
 });

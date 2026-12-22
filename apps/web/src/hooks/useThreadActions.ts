@@ -66,6 +66,7 @@ import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { clearThreadPreviewState } from "../previewStateStore";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
+import { savePins } from "../threadArtifacts";
 import { removeThreadDetailsExpanded } from "../threadDetailsExpandedStore";
 import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
 import { formatWorktreePathForDisplay, getOrphanedWorktreePathForThread } from "../worktreeCleanup";
@@ -314,6 +315,7 @@ function clearDeletedThreadPanelState(ref: ScopedThreadRef) {
   useDiffPanelStore.getState().removeThread(ref);
   usePreviewMiniPlayerStore.getState().removeThread(ref);
   removeThreadDetailsExpanded(ref);
+  savePins(ref, []);
 }
 
 /** A No project thread that already has its own folder, on a server that can promote it. */
@@ -573,6 +575,7 @@ export function useThreadActions() {
           releaseComposerDraftUploads(ref);
           clearComposerDraftForThread(ref);
           removeThreadDetailsExpanded(ref);
+          savePins(ref, []);
         }
         expireThreadUndos(target, [...LIST_PLACEMENT_UNDO_KINDS, "archive"]);
         refreshArchivedThreadsForEnvironment(target.environmentId);
@@ -796,6 +799,7 @@ export function useThreadActions() {
       releaseComposerDraftUploads(sideChatRef);
       clearComposerDraftForThread(sideChatRef);
       removeThreadDetailsExpanded(sideChatRef);
+      savePins(sideChatRef, []);
     }
     clearProjectDraftThreadById(
       scopeProjectRef(threadRef.environmentId, thread.projectId),
