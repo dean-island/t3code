@@ -15,6 +15,8 @@ import {
   OrchestrationV2ContextTransfer,
   OrchestrationV2DispatchCommandResult,
   ThreadGroup,
+  ArtifactTarget,
+  ThreadArtifact,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpEnvironmentTarget,
@@ -289,7 +291,32 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const artifactScope = {
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  threadId: Schema.optional(ThreadId),
+};
 export const ThreadToolkit = Toolkit.make(
+  Tool.make("t3_artifact_pin", {
+    ...commandTool,
+    description:
+      "Pin a Claude artifact URL or absolute HTML file path in the thread sidebar. Omit threadId for this thread. No upload.",
+    parameters: Schema.Struct({ ...artifactScope, ...ThreadArtifact.fields }),
+  }).annotate(Tool.Title, "Pin artifact"),
+  Tool.make("t3_artifact_unpin", {
+    ...commandTool,
+    description:
+      "Unpin an artifact by exact URL or absolute HTML path. Keeps the file and history.",
+    parameters: Schema.Struct({ ...artifactScope, url: ArtifactTarget }),
+  }).annotate(Tool.Title, "Unpin artifact"),
+  Tool.make("t3_artifact_list", {
+    ...commandTool,
+    description:
+      "List pinned artifacts and Claude or local HTML links from thread messages. Omit threadId for this thread.",
+    parameters: Schema.Struct(artifactScope),
+    success: Schema.Struct({
+      artifacts: Schema.Array(Schema.Struct({ ...ThreadArtifact.fields, pinned: Schema.Boolean })),
+    }),
+  }).annotate(Tool.Title, "List artifacts"),
   ScheduledTaskRunTool,
   ThreadSearchTool,
   ThreadConfigureTool,

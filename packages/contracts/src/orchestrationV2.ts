@@ -610,7 +610,29 @@ export const sameThreadGroup = (
   b: ThreadGroup | null | undefined,
 ) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
 
+export const ArtifactTarget = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(4096),
+  Schema.isPattern(
+    /^(?:https:\/\/claude\.ai\/(?:code\/)?artifact\/[\w-]+|\/(?!\/)[^\p{Cc}?#]*\.[hH][tT][mM][lL]?)$/u,
+  ),
+);
+export const ThreadArtifact = Schema.Struct({
+  url: ArtifactTarget,
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(240)),
+});
+export type ThreadArtifact = typeof ThreadArtifact.Type;
+export const ArtifactChange = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("pin"), item: ThreadArtifact }),
+  Schema.Struct({ action: Schema.Literal("unpin"), url: ArtifactTarget }),
+  Schema.Struct({
+    action: Schema.Literal("import"),
+    items: Schema.Array(ThreadArtifact).check(Schema.isMaxLength(100)),
+  }),
+]);
+export type ArtifactChange = typeof ArtifactChange.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
+  artifactPins: Schema.optional(Schema.Array(ThreadArtifact)),
   ...OrchestrationV2CreationFields,
   id: ThreadId,
   projectId: ProjectId,
@@ -3843,6 +3865,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.metadata.update"),
+    artifactChange: Schema.optional(ArtifactChange),
     commandId: CommandId,
     threadId: ThreadId,
     title: Schema.optional(TrimmedNonEmptyString),

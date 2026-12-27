@@ -1,4 +1,5 @@
 import { graphemePrefixByCodePoints } from "@t3tools/shared/graphemes";
+import { threadArtifacts } from "@t3tools/shared/threadArtifacts";
 
 import {
   type CommandId,
@@ -185,7 +186,40 @@ const threadGroupsOn = McpInvocationContext.McpInvocationContext.pipe(
   ),
 );
 
+const updateArtifact = Effect.fn("mcp.updateArtifact")(function* (
+  threadId: ThreadId | undefined,
+  artifactChange: import("@t3tools/contracts/orchestrationV2").ArtifactChange,
+) {
+  const { threads, projection } = yield* readThread(threadId);
+  const { sequence } = yield* threads
+    .dispatch({
+      type: "thread.metadata.update",
+      threadId: projection.thread.id,
+      commandId: yield* newCommandId(),
+      artifactChange,
+    })
+    .pipe(Effect.mapError(dispatchFailure));
+  return { sequence };
+});
 export const layer = McpToolAccess.toLayer(ThreadToolkit, {
+  t3_artifact_pin: writesThread((input) =>
+    updateArtifact(input.threadId, { action: "pin", item: { title: input.title, url: input.url } }),
+  ),
+  t3_artifact_unpin: writesThread((input) =>
+    updateArtifact(input.threadId, { action: "unpin", url: input.url }),
+  ),
+  t3_artifact_list: McpToolAccess.readsHistory((input) =>
+    Effect.gen(function* () {
+      const { projection } = yield* readThread(input.threadId, ["messages"]);
+      const pins = projection.thread.artifactPins ?? [];
+      return {
+        artifacts: threadArtifacts(projection.messages, pins).map((item) => ({
+          ...item,
+          pinned: pins.some((pin) => pin.url === item.url),
+        })),
+      };
+    }),
+  ),
   run_scheduled_task_now: McpToolAccess.writesEnvironment((input) =>
     Effect.gen(function* () {
       const scheduler = yield* ScheduledTasks.ScheduledTaskService;

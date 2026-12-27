@@ -2,7 +2,12 @@ import "~/index.css";
 
 import { RegistryContext } from "@effect/atom-react";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { AuthSourceControlWriteScope, type AuthSessionState } from "@t3tools/contracts/auth";
+import {
+  AuthOrchestrationOperateScope,
+  AuthPreviewOperateScope,
+  AuthSourceControlWriteScope,
+  type AuthSessionState,
+} from "@t3tools/contracts/auth";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { VcsRef } from "@t3tools/contracts/git";
@@ -23,6 +28,11 @@ const state = vi.hoisted(() => ({
   folder: "",
   pullRequests: [] as unknown[],
   issues: [] as unknown[],
+  artifactText: "",
+  artifactPins: [] as { title: string; url: string }[],
+  update: vi.fn(async (_value: unknown) => ({ _tag: "Success" })),
+  preview: vi.fn(async () => ({ _tag: "Success" })),
+  openArtifact: vi.fn(async () => {}),
   configLoaded: true,
   configAtom: null as unknown,
   hasServerThread: true,
@@ -72,6 +82,8 @@ vi.mock(import("~/components/files/projectFilesQueryState"), async (importOrigin
   };
 });
 
+vi.mock("~/browser/useOpenLink", () => ({ useOpenLink: () => state.openArtifact }));
+
 vi.mock(import("~/state/entities"), async (importOriginal) => {
   const threadShell = (ref: unknown) =>
     ref === null || !state.hasServerThread
@@ -99,6 +111,26 @@ vi.mock(import("~/state/entities"), async (importOriginal) => {
             scripts: [],
           }) as never,
     useProjects: (() => []) as never,
+    useQuietThreadProjection: (() => ({
+      projection: {
+        checkpointScopes: [],
+        thread: { lineage: {}, artifactPins: state.artifactPins },
+        runs: [],
+        visibleTurnItems: [],
+        turnItems: [],
+        providerThreads: [],
+        runtimeRequests: [],
+        subagents: [],
+        nodes: [],
+        providerTurns: [],
+        contextTransfers: [],
+        providerSessions: [],
+        attempts: [],
+        plans: [],
+        checkpoints: [],
+        messages: [{ role: "assistant", streaming: false, text: state.artifactText }],
+      },
+    })) as never,
     useQuietThreadShell: threadShell as never,
     readThreadShell: threadShell as never,
     useThreadIssueLinks: (() => state.issues) as never,
@@ -130,12 +162,19 @@ vi.mock(import("~/state/server"), async (importOriginal) => {
     },
   };
 });
+vi.mock(import("~/browser/openFileInPreview"), async (original) => ({
+  ...(await original()),
+  openFileInPreview: state.preview as never,
+}));
+vi.mock(import("~/state/use-orchestration-command"), () => ({
+  useOrchestrationCommand: (() => state.update) as never,
+}));
 vi.mock(import("~/state/session"), async (importOriginal) => {
   const actual = await importOriginal();
   const session = Atom.make(
     AsyncResult.success({
       authenticated: true,
-      scopes: [AuthSourceControlWriteScope],
+      scopes: [AuthOrchestrationOperateScope, AuthPreviewOperateScope, AuthSourceControlWriteScope],
       auth: {
         policy: "remote-reachable",
         bootstrapMethods: ["one-time-token"],
@@ -146,11 +185,12 @@ vi.mock(import("~/state/session"), async (importOriginal) => {
   );
   return {
     ...actual,
+    readPreparedConnection: (() => ({ httpBaseUrl: "http://localhost" })) as never,
     environmentSession: {
       ...actual.environmentSession,
       sessionStateAtom: (() => session) as never,
     },
-    useEnvironmentScope: (_environmentId, scope) => scope === AuthSourceControlWriteScope,
+    useEnvironmentScope: () => true,
     readEnvironmentScope: (_environmentId, scope) => scope === AuthSourceControlWriteScope,
   };
 });
@@ -578,4 +618,51 @@ it("gives screen readers the context row's details in its name, on an element wi
   // NVDA browse mode ignores the name of an element without a role.
   await expect.element(row).toHaveAttribute("role");
   await expect.element(row).toHaveAccessibleName(/cached.*output.*compact/i);
+});
+
+it("opens an artifact in the app or system browser and retains pins beyond loaded history", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  const url = "https://claude.ai/artifact/Example123";
+  state.artifactText = `[Example](${url})`;
+  {
+    await using _screen = await render(<Panel fixture={fixture} />);
+    await page.getByRole("button", { name: "Example", exact: true }).click();
+    expect(state.openArtifact).toHaveBeenCalledWith(url, { preference: "app" });
+    await page.getByRole("button", { name: "Open in system browser" }).click();
+    expect(state.openArtifact).toHaveBeenCalledWith(url, { preference: "system" });
+    await page.getByRole("button", { name: "Pin artifact", exact: true }).click();
+    expect(state.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: {
+          threadId: threadRef.threadId,
+          artifactChange: { action: "pin", item: { title: "Example", url } },
+        },
+      }),
+    );
+    state.artifactPins = [{ title: "Example", url }];
+  }
+  state.artifactText = "";
+  await using _screen = await render(<Panel fixture={fixture} />);
+  await page.getByRole("button", { name: "Unpin artifact" }).click();
+  expect(state.update).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: { threadId: threadRef.threadId, artifactChange: { action: "unpin", url } },
+    }),
+  );
+  state.artifactPins = [];
+});
+
+it("opens a pinned local proposal through the environment preview", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  state.artifactPins = [{ title: "Design", url: "/work/plain/design.html" }];
+  await using _screen = await render(<Panel fixture={fixture} />);
+  await page.getByRole("button", { name: "Design", exact: true }).click();
+  expect(state.preview).toHaveBeenCalledWith(
+    expect.objectContaining({
+      filePath: "/work/plain/design.html",
+      workspaceRoot: "/work/plain",
+      threadRef,
+    }),
+  );
+  state.artifactPins = [];
 });

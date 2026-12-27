@@ -749,6 +749,17 @@ it.effect(
         createdBy: "user",
         creationSource: "web",
       });
+      const item = { url: "/work/design.html", title: "Proposal" };
+      for (const action of ["pin", "unpin"] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          threadId,
+          commandId: CommandId.make(action + "-artifact"),
+          artifactChange: action === "pin" ? { action, item } : { action, url: item.url },
+        });
+        const stored = yield* projections.getThreadProjection(threadId);
+        assert.deepEqual(stored.thread.artifactPins, action === "pin" ? [item] : []);
+      }
       for (const enabled of [false, true]) {
         yield* orchestrator.dispatch({
           type: "thread.auto-settle.set",

@@ -611,6 +611,23 @@ it.effect(
       expect(pinned.isError).toBe(false);
       expect(pinned.structuredContent).toMatchObject({ sequence: expect.any(Number) });
 
+      const item = { url: "/work/design.html", title: "Design" };
+      for (const action of ["pin", "unpin"] as const) {
+        const result = yield* call(
+          "t3_artifact_" + action,
+          { threadId: otherThreadId, ...(action === "pin" ? item : { url: item.url }) },
+          clientScope("auto"),
+        );
+        expect(result.isError, JSON.stringify(result.content)).toBe(false);
+        const listed = yield* call(
+          "t3_artifact_list",
+          { threadId: otherThreadId },
+          clientScope("auto"),
+        );
+        expect(listed.structuredContent).toEqual({
+          artifacts: action === "pin" ? [{ ...item, pinned: true }] : [],
+        });
+      }
       const aboveCeiling = yield* call(
         "t3_thread_organize",
         { action: "pin", threadId: otherThreadId },
@@ -663,6 +680,12 @@ it.effect("a read-only client reads threads and is refused every write before it
     expect(configuration.isError).toBe(false);
     expect(configuration.structuredContent).toMatchObject({ runtimeMode: "auto" });
 
+    const denied = yield* call("t3_artifact_pin", {
+      threadId: otherThreadId,
+      title: "Design",
+      url: "/work/design.html",
+    });
+    expect(declaredFailure(denied)).toMatchObject({ code: "capability_denied" });
     const pinned = yield* call("t3_thread_organize", {
       action: "pin",
       threadId: otherThreadId,
