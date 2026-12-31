@@ -29,6 +29,8 @@ OWNER = DATA / "server-owner.sqlite"
 RUNTIME = DATA / "server-runtime.json"
 APPS = {"official": OFFICIAL, "local": LOCAL}
 LINKS = ("settings.json", "keybindings.json", "client-settings.json")
+# The Node major T3 pins in package.json. The shell default may be older.
+NODE_BIN = "/opt/homebrew/opt/node@26/bin"
 
 
 class Busy(Exception):
@@ -533,6 +535,7 @@ def rebuild():
     with tempfile.TemporaryDirectory(dir=STATE) as tmp:
         stage = Path(tmp)
         repo = stage / "repo"
+        os.environ["PATH"] = NODE_BIN + os.pathsep + os.environ["PATH"]
         subprocess.run(
             ["git", "clone", "--local", "--quiet", "--no-checkout", ROOT, repo],
             check=True,
