@@ -111,6 +111,10 @@ export const make = Effect.gen(function* () {
   const linuxDesktopEntryConfig = yield* LinuxDesktopEntryConfig;
   return yield* Effect.sync((): DesktopPreReadyElectronOptions["Service"] => {
     Electron.app.on("child-process-gone", keepAliveAfterLastGpuFallback);
+    // Chromium hides text fields from macOS accessibility until asked, and tools like uvim never ask.
+    if (platform === "darwin") {
+      Electron.app.once("ready", () => Electron.app.setAccessibilitySupportEnabled(true));
+    }
     const linuxPasswordStoreCommandLine =
       platform === "linux"
         ? readCommandLineSwitchValue(Electron.app.commandLine, "password-store")
