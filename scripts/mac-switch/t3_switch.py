@@ -143,7 +143,9 @@ def check_db(path, manifest, idle):
         require(recorded == manifest, "Migration history mismatch")
         runs, pending = db.execute("""
             SELECT (SELECT count(*) FROM orchestration_v2_projection_runs
-                WHERE status IN ('preparing','queued','starting','running','waiting')),
+                WHERE status IN ('preparing','starting','running','waiting')
+                -- T3 leaves held messages queued across restarts.
+                OR (status='queued' AND json_extract(payload_json,'$.queueHeld') IS NOT 1)),
                 (SELECT count(*) FROM orchestration_v2_projection_runtime_requests
                 WHERE status='pending')
         """).fetchone()

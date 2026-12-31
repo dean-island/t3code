@@ -53,7 +53,7 @@ class SwitchTest(unittest.TestCase):
         self.db.executescript("""PRAGMA journal_mode=WAL;
         CREATE TABLE effect_sql_migrations(migration_id,name);
         INSERT INTO effect_sql_migrations VALUES(1,'first');
-        CREATE TABLE orchestration_v2_projection_runs(status);
+        CREATE TABLE orchestration_v2_projection_runs(status,payload_json DEFAULT '{}');
         CREATE TABLE orchestration_v2_projection_runtime_requests(status);
         CREATE TABLE messages(body);
         INSERT INTO messages VALUES('uncheckpointed');""")
@@ -78,15 +78,26 @@ class SwitchTest(unittest.TestCase):
                 t.check_db(t.DB, wrong, False)
 
     def test_busy(self):
-        for table, status in [("runs", "running"), ("runtime_requests", "pending")]:
+        for table, status in [
+            ("runs", "running"),
+            ("runs", "queued"),
+            ("runtime_requests", "pending"),
+        ]:
             self.db.execute(
-                f"INSERT INTO orchestration_v2_projection_{table} VALUES(?)", (status,)
+                f"INSERT INTO orchestration_v2_projection_{table}(status) VALUES(?)", (status,)
             )
             self.db.commit()
             with self.assertRaises(t.Busy):
                 t.check_db(t.DB, t.migrations(), True)
             self.db.execute(f"DELETE FROM orchestration_v2_projection_{table}")
             self.db.commit()
+
+    def test_held_queue_is_idle(self):
+        self.db.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES('queued','{\"queueHeld\":true}')"
+        )
+        self.db.commit()
+        self.assertEqual(t.check_db(t.DB, t.migrations(), True), (0, 0))
 
     def test_ambiguous(self):
         t.RUNTIME.write_text("{}")
