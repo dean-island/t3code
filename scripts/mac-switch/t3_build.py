@@ -11,6 +11,8 @@ BASE = "54edf6af83e72fefa86c2977afdd762b9075101c"
 VERSION = "0.1.18"
 # Reviewed optional artifact fields. The release can decode them but drops them on rewrite.
 ARTIFACT_CONTRACT = "a0420c9c7cb28266cb2215fc72c35fa3dbf80b56"
+# Reviewed scroll shortcut commands. The release ignores the rules but keeps them in the file.
+KEYBINDINGS_CONTRACT = "a57d5b8b630844b7e41eb2d7726c058b7ea00a8c"
 
 
 def require(ok, reason):
@@ -83,9 +85,12 @@ def build(out):
             "apps/server/src/persistence",
             "packages/contracts",
             ":(exclude)packages/contracts/src/orchestrationV2.ts",
+            ":(exclude)packages/contracts/src/keybindings.ts",
         )
         and git("rev-parse", "HEAD:packages/contracts/src/orchestrationV2.ts")
-        in {ARTIFACT_CONTRACT, git("rev-parse", BASE + ":packages/contracts/src/orchestrationV2.ts")},
+        in {ARTIFACT_CONTRACT, git("rev-parse", BASE + ":packages/contracts/src/orchestrationV2.ts")}
+        and git("rev-parse", "HEAD:packages/contracts/src/keybindings.ts")
+        in {KEYBINDINGS_CONTRACT, git("rev-parse", BASE + ":packages/contracts/src/keybindings.ts")},
         "Review store changes before building",
     )
     env = {

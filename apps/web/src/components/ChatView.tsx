@@ -2611,6 +2611,7 @@ export default function ChatView(props: ChatViewProps) {
     onComposerPageScrollKeyDownStable,
     onComposerPageScrollKeyUpStable,
     onComposerPageScrollReleaseStable,
+    scrollPage,
     scrollToEnd,
     onTimelineAnchorReadyStable,
     onTimelineAnchorSizeChangedStable,
@@ -3424,6 +3425,14 @@ export default function ChatView(props: ChatViewProps) {
         !event.isComposing &&
         event.keyCode !== 229 &&
         turnNavigationRef.current?.step("next") === true,
+      "thread.scrollPageUp": ({ event }) => {
+        if (event.isComposing || event.keyCode === 229) return false;
+        scrollPage("PageUp", event.repeat);
+      },
+      "thread.scrollPageDown": ({ event }) => {
+        if (event.isComposing || event.keyCode === 229) return false;
+        scrollPage("PageDown", event.repeat);
+      },
       "chat.find": () => {
         if (!isServerThread || serverConfig?.threadFind !== true || activeThreadKey === null)
           return false;

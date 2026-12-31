@@ -276,7 +276,9 @@ export function createPageScrollController({
     state.holdAnimationFrame = env.requestAnimationFrame(step);
   };
 
-  return {
+  const releaseActiveKey = () => stop({ cancelDiscreteAnimation: state.holdActive });
+
+  const controller = {
     handleKeyDown(key: PageScrollKey) {
       const container = getContainer();
       if (!container) {
@@ -297,14 +299,17 @@ export function createPageScrollController({
 
       const start = container.scrollTop;
       const distance = readPageScrollDistance(container) * getDirection(key);
-      state.animation = new AbortController();
+      const animation = new AbortController();
+      state.animation = animation;
       void animatePageScroll(
         (progress) => {
           container.scrollTop = start + distance * progress;
         },
-        state.animation.signal,
+        animation.signal,
         env,
-      );
+      ).then(() => {
+        if (state.animation === animation) state.animation = null;
+      });
 
       state.holdDelayTimeout = env.setTimeout(() => {
         state.holdDelayTimeout = 0;
@@ -322,11 +327,17 @@ export function createPageScrollController({
 
       stop({ cancelDiscreteAnimation: state.holdActive });
     },
-    releaseActiveKey() {
-      stop({ cancelDiscreteAnimation: state.holdActive });
+    // macOS drops a chord's keyup while Cmd is down, so a bound shortcut scrolls one page per
+    // keydown instead of holding. Repeats wait for the running page or it would never advance.
+    handleShortcut(key: PageScrollKey, repeat: boolean) {
+      if (repeat && state.animation) return;
+      controller.handleKeyDown(key);
+      releaseActiveKey();
     },
+    releaseActiveKey,
     dispose() {
       stop({ cancelDiscreteAnimation: true });
     },
   };
+  return controller;
 }

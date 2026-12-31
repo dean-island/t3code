@@ -433,6 +433,10 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     return true;
   };
   const onComposerPageScrollKeyDownStable = useStableCallback(onComposerPageScrollKeyDown);
+  const scrollPage = (key: PageScrollKey, repeat: boolean) => {
+    cancelBoundaryScroll();
+    pageScrollControllerRef.current?.handleShortcut(key, repeat);
+  };
   // The list does not follow footer layout, so the resting composer cannot scroll it. Growth
   // above the composer (a new notice) would cover the last rows instead.
   const followedInsetRef = useRef(composerTimelineInset);
@@ -639,6 +643,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     onComposerPageScrollKeyDownStable,
     onComposerPageScrollKeyUpStable,
     onComposerPageScrollReleaseStable,
+    scrollPage,
     scrollToEnd: scrollToEndStable,
     onTimelineAnchorReadyStable,
     onTimelineAnchorSizeChangedStable,

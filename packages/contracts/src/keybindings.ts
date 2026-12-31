@@ -42,6 +42,8 @@ const THREAD_KEYBINDING_COMMANDS = [
   "thread.next",
   "thread.previousTurn",
   "thread.nextTurn",
+  "thread.scrollPageUp",
+  "thread.scrollPageDown",
   "thread.recent.next",
   "thread.recent.previous",
   "thread.copyReference",
